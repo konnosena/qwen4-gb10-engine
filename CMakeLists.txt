@@ -1,0 +1,52 @@
+# Modified in 2026 by Qwen4 GB10 contributors.
+cmake_minimum_required(VERSION 3.28)
+
+include(cmake/NinferPlatform.cmake)
+
+project(ninfer LANGUAGES C CXX CUDA)
+ninfer_validate_platform()
+
+# --- Global settings ---------------------------------------------------------
+option(NINFER_BUILD_ENGINE "Build models, frontend and Engine" ON)
+option(NINFER_BUILD_APPS "Build the CLI, server and perplexity evaluator" ON)
+option(NINFER_ENABLE_DISTRIBUTED "Build distributed execution and NCCL communication" OFF)
+
+if(NINFER_BUILD_APPS AND NOT NINFER_BUILD_ENGINE)
+  message(FATAL_ERROR "NINFER_BUILD_APPS requires NINFER_BUILD_ENGINE")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(CMAKE_GENERATOR MATCHES "Ninja")
+  set_property(GLOBAL PROPERTY JOB_POOLS ninfer_link=1)
+  set(CMAKE_JOB_POOL_LINK ninfer_link)
+endif()
+
+# The apps use product input, logging and protocol adapters.
+set(NINFER_BUILD_PRODUCT_SUPPORT OFF)
+if(NINFER_BUILD_ENGINE AND NINFER_BUILD_APPS)
+  set(NINFER_BUILD_PRODUCT_SUPPORT ON)
+endif()
+
+include(cmake/Dependencies.cmake)
+include(cmake/NinferTargets.cmake)
+
+# Project binaries share the same libraries and CUDA runtime. These defaults are
+# set after third-party targets so their build policies remain independent.
+set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
+
+# --- Subdirectories ----------------------------------------------------------
+add_subdirectory(src)
+if(NINFER_BUILD_APPS)
+  add_subdirectory(apps)
+endif()

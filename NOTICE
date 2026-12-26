@@ -1,0 +1,9 @@
+Qwen4 GB10 engine
+Copyright 2026 Qwen4 GB10 contributors
+
+This product is a modified version of NInfer (base commit 06013e643), Copyright the NInfer authors,
+licensed under the Apache License, Version 2.0 (see LICENSE).
+Files changed from that version carry a "Modified in 2026 by Qwen4 GB10 contributors" notice at the
+top; files added in this product carry an SPDX license identifier and a copyright line.
+
+Vendored dependencies under third_party/ keep their own license and notice files.

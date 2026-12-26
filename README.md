@@ -1,0 +1,168 @@
+# Qwen4-35B-A3B inference engine for DGX Spark (GB10)
+
+A C++/CUDA inference server built for one model on one machine: **Qwen4-35B-A3B** on an
+**NVIDIA DGX Spark** (GB10, `sm_121a`). Kernels, memory layout and defaults are tuned for this pair.
+Other GPUs, other models and multi-node setups are out of scope for this repository.
+
+[日本語の要約](#日本語の要約)
+
+- OpenAI-compatible HTTP API, up to 32 concurrent requests, up to 262,144 tokens of context per request.
+- Prefill: NVFP4 W4A4 dense input projections (the 4-bit weights are built from the FP8 weights on the
+  GPU at startup), a fused single-sequence GatedDeltaNet prefill kernel, a packed gated-residual chain,
+  FP8 sparse attention with pooled indexer selection, L2-sized GEMM slices and multistage MoE tiles.
+- Decode: register-direct gated-residual kernels, NVFP4 W4A16 input projections, a BF16
+  GatedDeltaNet state and CUDA graphs.
+- Speculative decoding with a DFlash2 drafter (3 draft tokens, adjusted per request). A drafter tuned
+  for Japanese with a 64K proposal vocabulary is published separately (see [Models](#models)).
+
+No prebuilt Docker image is distributed. Build the image yourself with `deploy/dgx-spark/build_image.sh`.
+
+## Requirements
+
+- One NVIDIA DGX Spark (GB10). The build also runs on the Spark (arm64 Docker host).
+- NVIDIA driver with CUDA 13.x support (580 series or newer), Docker and the NVIDIA Container Toolkit.
+- Disk: about 110 GB free while preparing the model (three 34 GB artifacts exist at once; the
+  intermediate one can be deleted afterwards), plus about 30 GB for the builder image, the build
+  directory and the runtime image.
+- For the drafter patch step only: Python 3 with PyTorch (CUDA) and `safetensors`, for example an NGC
+  PyTorch container.
+
+## Models
+
+| What | Where | License |
+|---|---|---|
+| Qwen4-35B-A3B | Hugging Face [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Apache-2.0 |
+| Japanese DFlash2 drafter, 64K proposal vocabulary | Hugging Face [`konnosena/qwen4-35b-a3b-ja-dflash2-drafter`](https://huggingface.co/konnosena/qwen4-35b-a3b-ja-dflash2-drafter) | Apache-2.0 |
+
+### 1. Base artifact
+
+The engine loads a single-file `.ninfer` artifact (weights, tokenizer, chat template and configuration
+in one file). Start from the Qwen4-35B-A3B artifact that contains Text, Vision, MTP, the Q4 proposal
+head and a DFlash2 component, placed at `models/qwen4_35b_a3b.ninfer`:
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `qwen4_35b_a3b.ninfer` | 34,205,684,228 bytes | `7bc003cc38e087cd948caba1e297236577c14c076fbd853503aee3589530c072` |
+
+### 2. Drafter and proposal vocabulary
+
+```sh
+hf download konnosena/qwen4-35b-a3b-ja-dflash2-drafter --local-dir models/ja-drafter
+```
+
+### 3. Patch the drafter into the artifact
+
+Run from the repository root. The first step re-encodes only the drafter weights (PyTorch with CUDA);
+the second keeps the 65,536 proposal-head rows listed in the vocabulary file (standard library only,
+about a minute). The target model's weights are not touched.
+
+```sh
+PYTHONPATH=. python3 tools/distill/patch_dflash2.py \
+  --src models/qwen4_35b_a3b.ninfer \
+  --weights models/ja-drafter/qwen4_35b_a3b.dflash2ja.drafter.safetensors \
+  --out models/qwen4_35b_a3b.dflash2ja.ninfer
+PYTHONPATH=. python3 tools/distill/revocab_artifact.py \
+  --src models/qwen4_35b_a3b.dflash2ja.ninfer \
+  --ids models/ja-drafter/dflash2ja-vocab64k.i32 \
+  --out models/qwen4_35b_a3b.dflash2ja-v64k.ninfer
+rm models/qwen4_35b_a3b.dflash2ja.ninfer   # intermediate, no longer needed
+```
+
+The unpatched `qwen4_35b_a3b.ninfer` also works: set `model.path` in the configuration to it.
+Japanese decode is faster with the patched artifact; the output distribution is the same.
+
+## Build
+
+```sh
+git clone https://github.com/konnosena/qwen4-gb10-engine
+cd qwen4-gb10-engine
+deploy/dgx-spark/build_image.sh qwen4-spark:local
+```
+
+`build_image.sh` builds a CUDA 13.4 builder image, compiles the server for `sm_121a` into
+`build/release` (incremental after the first run) and packages the runtime image. Set the number of
+parallel compile jobs with `J=8` (about 2 to 3 GiB of memory per job).
+
+## Run
+
+```sh
+MODELS=$PWD/models deploy/dgx-spark/run.sh start qwen4-spark:local   # waits for /health
+curl -s http://127.0.0.1:8101/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"こんにちは"}]}'
+deploy/dgx-spark/run.sh logs
+deploy/dgx-spark/run.sh stop
+```
+
+Loading takes one to two minutes. To change settings, copy `deploy/dgx-spark/qwen4-spark.toml`,
+edit it and start with `CONFIG=/path/to/qwen4-spark.toml`. See
+[deploy/dgx-spark/README.md](deploy/dgx-spark/README.md) for details.
+
+## Configuration highlights
+
+| Key | Value | Notes |
+|---|---|---|
+| `engine.max_concurrency` | 32 | Requests processed at the same time |
+| `engine.max_context` | 262144 | Per-request context limit; KV capacity is planned from the remaining memory |
+| `engine.prefill_chunk` | 32768 | Prefill tokens per step while no request is decoding |
+| `engine.prefill_chunk_during_decode` | 8192 | Per-step prefill cap while any request decodes |
+| `engine.linear_state_dtype` | `bf16` | GatedDeltaNet recurrent state |
+| `engine.kv_dtype` | `fp8` | KV cache |
+| `speculative.backend` / `draft_tokens` | `dflash2` / 3 | Draft length adapts per request |
+| `server.host` / `port` | `127.0.0.1` / 8101 | Use `0.0.0.0` to accept LAN clients |
+| `server.api_key` | unset | When set, Bearer authentication is required |
+
+With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.79 million tokens:
+22 full 262,144-token contexts, or about 180K tokens per request with 32
+concurrent requests.
+
+## Performance
+
+One DGX Spark, the configuration above with the patched artifact. Baseline: the unmodified baseline
+build with the same model. Single measurements; expect about 5% variation.
+
+Prefill, one request, cold cache, prefill chunk 32768:
+
+| Prompt | Baseline tok/s | This engine tok/s | Speedup | TTFT |
+|---|---:|---:|---:|---:|
+| 8K | 8,274 | 15,292 | 1.85x | 0.60 s |
+| 32K | 8,253 | 16,623 | 2.01x | 1.87 s |
+| 128K | 7,706 | 16,544 | 2.15x | 7.45 s |
+
+Decode, total throughput in steady state, Japanese prompts, temperature 1, 1,024 generated tokens per
+request:
+
+| Concurrent requests | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline tok/s | 91.2 | 136.6 | 201.6 | 286.5 | 390.0 | 543.5 |
+| This engine tok/s | 108.7 | 171.9 | 253.8 | 349.2 | 469.3 | 690.6 |
+| Speedup | 1.19x | 1.26x | 1.26x | 1.22x | 1.20x | 1.27x |
+
+## Quality
+
+The NLL on Japanese and English text differs from the baseline configuration by −0.09% (mean of
+two runs). The lower-precision paths (NVFP4 prefill projections, BF16 recurrent state, pooled
+sparse-attention selection) are included in this measurement. A 69K-token needle test passes.
+
+The drafter only proposes tokens. Every proposal is verified by the target model with
+distribution-preserving speculative sampling, so the drafter changes speed, not the output
+distribution.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the license and notices.
+Vendored dependencies under `third_party/` keep their own licenses.
+The model weights are licensed separately (see [Models](#models)).
+
+## 日本語の要約
+
+DGX Spark (GB10、`sm_121a`) 1 台で Qwen4-35B-A3B を動かすための推論エンジンです。
+このモデルとこの機材に絞って、カーネルと既定値を調整しています。
+
+- OpenAI 互換の HTTP API。最大 32 同時リクエスト、1 リクエストの文脈長は最大 262,144 トークンです。
+- 投機デコードには DFlash2 の drafter を使います。日本語向けに追加学習し、提案語彙を 64K に絞った
+  drafter を Hugging Face の `konnosena/qwen4-35b-a3b-ja-dflash2-drafter` で公開しています。
+  提案は本体のモデルが分布を保つ方式で検証するので、drafter によって出力の分布は変わりません。
+- 公式の Docker イメージは配布しません。`deploy/dgx-spark/build_image.sh` で各自ビルドしてください。
+- 手順は、上の「Models」(モデルの準備)、「Build」、「Run」の順に進めます。
+- 性能と品質は「Performance」と「Quality」の表を見てください。
+- ライセンスは Apache-2.0 です。表記は LICENSE と NOTICE にあります。

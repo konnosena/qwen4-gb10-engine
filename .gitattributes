@@ -1,0 +1,5 @@
+# Modified in 2026 by Qwen4 GB10 contributors.
+# Preserve repository-pinned upstream sources byte-for-byte; project-owned files retain Git's
+# default whitespace checks.
+/third_party/spdlog/include/** -whitespace
+/third_party/spdlog/src/** -whitespace

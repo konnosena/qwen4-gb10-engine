@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Qwen4 GB10 contributors
+# Qwen4-35B-A3B on one DGX Spark (GB10): up to 32 concurrent requests, per-request context up to 256K.
+# This is the only file to edit. Mount an edited copy over /etc/qwen4/qwen4-spark.toml (run.sh: CONFIG=...).
+
+[model]
+path = "/models/qwen4_35b_a3b.dflash2ja-v64k.ninfer" # Japanese-tuned DFlash2 drafter, 64K proposal vocabulary (README); the plain qwen4_35b_a3b.ninfer also works
+vision = true
+
+[engine]
+max_context = 262144 # per-request limit; shared KV capacity is planned from the remaining memory
+max_concurrency = 32
+kv_dtype = "fp8"
+linear_state_dtype = "bf16" # GatedDeltaNet recurrent state; faster decode, NLL within noise of fp32
+ple_placement = "auto"
+context_capacity = "auto"
+memory_headroom = "10GiB" # host memory left free for the OS and other processes
+prefill_chunk = 32768 # prefill tokens per step while no request is decoding; long prompts reach the first token sooner
+prefill_chunk_during_decode = 8192 # per-step cap while any request decodes; every prefill step delays their next token
+cuda_graph = true
+
+[speculative]
+backend = "dflash2"
+draft_tokens = 3 # adaptive per request; 3 measured best for 8-32 concurrent users
+proposal_head = "optimized"
+
+[vision]
+memory_budget = "1GiB"
+
+[server]
+host = "127.0.0.1" # use "0.0.0.0" to accept LAN clients
+port = 8101
+model_id = "qwen4-35b-a3b"
+# api_key = "set-a-key-here"

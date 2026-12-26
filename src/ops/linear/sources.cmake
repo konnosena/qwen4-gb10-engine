@@ -1,0 +1,10 @@
+# Modified in 2026 by Qwen4 GB10 contributors.
+include("${CMAKE_CURRENT_LIST_DIR}/kernels/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/projection/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/split/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/add/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/bias/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/swiglu/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/pair/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/topk/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/dense_nvfp4/sources.cmake")
