@@ -7,11 +7,11 @@
 #      START_TIMEOUT (seconds to wait for /health, default 600).
 set -euo pipefail
 IMG=${2:-${IMAGE:-qwen4-spark:latest}}
-MODELS=${MODELS:?set MODELS to the directory holding the model artifact named in the config}
 fail() { echo "$1" >&2; docker logs --tail 40 qwen4 2>&1 || true
          docker rm -f qwen4 >/dev/null 2>&1 || true; exit 1; }
 case ${1:-start} in
   start)
+    : "${MODELS:?set MODELS to the directory holding the model artifact named in the config}"
     extra=(); [[ -n ${CONFIG:-} ]] && extra=(-v "$CONFIG:/etc/qwen4/qwen4-spark.toml:ro")
     docker run -d --name qwen4 --restart unless-stopped --gpus all --network host --ipc host \
       --ulimit memlock=-1 -v "$MODELS:/models:ro" "${extra[@]}" "$IMG" >/dev/null

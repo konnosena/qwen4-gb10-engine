@@ -6,4 +6,11 @@ licensed under the Apache License, Version 2.0 (see LICENSE).
 Files changed from that version carry a "Modified in 2026 by Qwen4 GB10 contributors" notice at the
 top; files added in this product carry an SPDX license identifier and a copyright line.
 
+deploy/dgx-spark/langfix_v4.nlfx is derived from langfix_v4.pt of yi-sudo/qwen4-langfix
+(https://github.com/yi-sudo/qwen4-langfix, commit 4379164), licensed under the Apache License,
+Version 2.0. Modification: the data was converted with tools/langfix/convert_langfix.py to a
+class-table format (one penalty row per token script class and one class index per token, instead of
+one penalty row per token). The language-consistency logit correction in src/ops/sampling/langfix.cu
+implements the method of that work.
+
 Vendored dependencies under third_party/ keep their own license and notice files.

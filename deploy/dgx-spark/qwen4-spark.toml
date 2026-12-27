@@ -27,6 +27,11 @@ proposal_head = "optimized"
 [vision]
 memory_budget = "1GiB"
 
+[generation.sampling]
+# Used when a request omits the field. Qwen recommends 1.5 for non-thinking requests, but on Japanese
+# it nearly doubles stray English words and Simplified Chinese characters; requests may still set it.
+presence_penalty = 0.0
+
 [server]
 host = "127.0.0.1" # use "0.0.0.0" to accept LAN clients
 port = 8101

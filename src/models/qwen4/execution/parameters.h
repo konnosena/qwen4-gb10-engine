@@ -7,6 +7,7 @@
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/ple.h"
+#include "ninfer/ops/langfix.h"
 #include "ops/linear/dense_nvfp4/weight.h"
 
 #include <optional>
@@ -76,6 +77,8 @@ struct TextParameters {
     Weight embedding;
     LinearParameters head;
     std::optional<Weight> head_q6; // DGX Spark 6-bit copy for blocks of few columns
+    // Language-conditional logit correction applied to every target head output (NINFER_LANGFIX).
+    std::optional<ops::LangfixTables> langfix;
     FinalHcParameters final_hc;
     std::vector<BlockParameters> layers;
     std::optional<PleParameters> ple;

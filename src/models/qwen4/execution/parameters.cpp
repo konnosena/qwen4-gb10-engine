@@ -155,6 +155,10 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
         text.head_q6 = ops::detail::requantize::groupwise_from_fp8_rows(text.head.weight,
                                                                         QType::Q6_G64_FP16);
     }
+    // The correction is per token of the whole vocabulary: one rank must hold every head row.
+    if (this->profile->local.vocabulary_begin == 0 &&
+        std::int64_t(this->profile->local.vocabulary) == text.head.weight.n)
+        text.langfix = ops::configured_langfix(text.head.weight.n, text.head.weight.k);
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
         text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));

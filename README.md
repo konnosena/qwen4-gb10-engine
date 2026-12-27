@@ -17,6 +17,8 @@ Other GPUs, other models and multi-node setups are out of scope for this reposit
 - Copy-based drafts: when the newest tokens repeat an earlier part of the prompt or the output, the
   tokens that followed are proposed as drafts (up to 31 per step when the request is verified alone,
   15 otherwise). Always on; no setting.
+- A language-consistency correction on the output logits keeps Japanese answers from mixing in stray
+  English words and Simplified Chinese characters (on by default; `NINFER_LANGFIX=0` turns it off).
 
 No prebuilt Docker image is distributed. Build the image yourself with `deploy/dgx-spark/build_image.sh`.
 
@@ -111,12 +113,39 @@ edit it and start with `CONFIG=/path/to/qwen4-spark.toml`. See
 | `engine.linear_state_dtype` | `bf16` | GatedDeltaNet recurrent state |
 | `engine.kv_dtype` | `fp8` | KV cache |
 | `speculative.backend` / `draft_tokens` | `dflash2` / 3 | Draft length adapts per request |
+| `generation.sampling.presence_penalty` | 0.0 | Used when a request omits it (see [Language consistency](#language-consistency)) |
 | `server.host` / `port` | `127.0.0.1` / 8101 | Use `0.0.0.0` to accept LAN clients |
 | `server.api_key` | unset | When set, Bearer authentication is required |
 
 With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.77 million tokens:
 22 full 262,144-token contexts, or about 180K tokens per request with 32
 concurrent requests.
+
+## Language consistency
+
+Qwen4-35B-A3B sometimes mixes English words, Simplified Chinese characters or Hangul into Japanese
+answers; this comes from the model itself. The engine applies a language-consistency correction on the
+output logits: it estimates the language of the text from the last hidden state and lowers the logits
+of tokens whose script that language does not use. The correction applies to decode, prefill and
+speculative verification; speculative decoding stays exact for the corrected distribution. The
+correction table ships in the image (`/opt/qwen4/share/langfix_v4.nlfx`). To turn it off, start the
+container with the environment variable `NINFER_LANGFIX=0` (for example `docker run -e NINFER_LANGFIX=0`,
+see [deploy/dgx-spark/README.md](deploy/dgx-spark/README.md)).
+
+20 Japanese prompts, 3 answers each (temperature 0.7, top_p 0.8, top_k 20, presence_penalty 0), counted
+in the answer text:
+
+| | Without correction | With correction |
+|---|---:|---:|
+| Answers with any mixed-in language | 67% | 45% |
+| Simplified Chinese characters per 10K tokens | 22.0 | 2.6 |
+| English words per 10K tokens (prompts about LLM evaluation excluded) | 18.7 | 6.8 |
+| Hangul, Cyrillic and other scripts per 10K tokens | 0.27 | 0 |
+
+The correction lowers the perplexity NLL by 1.4% on Japanese and 0.3% on
+English text, and slows decode by 1 to 2%. The default `presence_penalty` for requests that
+omit it is 0: the value 1.5 often recommended for non-thinking requests nearly doubles the mixing on
+Japanese. A request may still set its own value.
 
 ## Performance
 
@@ -150,11 +179,16 @@ Copy-based drafts, one request, temperature 1:
 Japanese prose runs at the same speed. Copied drafts are verified with the same speculative sampling,
 so the output distribution does not change.
 
+The tables above were measured without the language-consistency correction; with it (the default),
+decode is 1 to 2% slower and prefill is unchanged.
+
 ## Quality
 
-The NLL on Japanese and English text differs from the baseline configuration by −0.16% (mean of
-two runs). The lower-precision paths (NVFP4 prefill projections, BF16 recurrent state, pooled
-sparse-attention selection) are included in this measurement. A 69K-token needle test passes.
+Without the language-consistency correction, the NLL on Japanese and English text differs from the
+baseline configuration by −0.16% (mean of two runs). The lower-precision paths (NVFP4 prefill
+projections, BF16 recurrent state, pooled sparse-attention selection) are included in this measurement.
+With the correction (the default), the NLL is 1.8% lower on Japanese and 0.3% higher
+on English than the baseline configuration. A 69K-token needle test passes.
 
 The drafter and the copy-based drafts only propose tokens. Every proposal is verified by the target
 model with distribution-preserving speculative sampling, so they change speed, not the output
@@ -177,6 +211,8 @@ DGX Spark (GB10、`sm_121a`) 1 台で Qwen4-35B-A3B を動かすための推論�
   提案は本体のモデルが分布を保つ方式で検証するので、drafter によって出力の分布は変わりません。
 - 直前の token 列がプロンプトや出力の前の部分と一致したときは、その続きを複写して下書きにします。
   コードや JSON の編集が速くなります。複写した下書きも同じ方式で検証するので、出力の分布は変わりません。
+- 日本語の回答に英単語や簡体字が混ざるのを抑える補正を、出力の logits にかけています（既定で有効。
+  環境変数 `NINFER_LANGFIX=0` で止められます）。
 - 公式の Docker イメージは配布しません。`deploy/dgx-spark/build_image.sh` で各自ビルドしてください。
 - 手順は、上の「Models」(モデルの準備)、「Build」、「Run」の順に進めます。
 - 性能と品質は「Performance」と「Quality」の表を見てください。

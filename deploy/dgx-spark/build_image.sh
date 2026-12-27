@@ -28,7 +28,7 @@ cp "$SRC/$BD/apps/ninfer-serve" "$SRC/$BD/apps/ninfer" "$D/healthcheck" "$STAGE/
 cp -a "$SRC/$BD"/lib/*.so* "$STAGE/lib/"
 cp "$D/qwen4-spark.toml" "$STAGE/"
 cp "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/share/"
-[[ -f "$SRC/THIRD_PARTY.md" ]] && cp "$SRC/THIRD_PARTY.md" "$STAGE/share/"
+cp "$D/langfix_v4.nlfx" "$STAGE/share/" # language-mixing logit correction, loaded at startup
 printf 'revision %s\nbuilt %s\n' "$REV" "$(date -u +%FT%TZ)" > "$STAGE/share/BUILD_INFO"
 chmod 755 "$STAGE/bin/"*
 docker build -t "$TAG" --label org.opencontainers.image.revision="$REV" -f "$D/Dockerfile" "$STAGE"

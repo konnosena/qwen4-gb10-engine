@@ -10,6 +10,8 @@ Model preparation (base artifact, drafter patch) is described in the
 
 - `/opt/qwen4/bin/`: the OpenAI-compatible HTTP server, the CLI and `healthcheck`.
 - `/etc/qwen4/qwen4-spark.toml`: the configuration. It is the only file to edit.
+- `/opt/qwen4/share/langfix_v4.nlfx`: the table of the language-consistency correction on the output
+  logits, loaded at startup.
 - `/opt/qwen4/share/LICENSE`, `NOTICE`: license and notices.
 - `/opt/qwen4/share/BUILD_INFO`: source revision and build time.
 
@@ -69,6 +71,10 @@ zstd -dc qwen4-spark-local.tar.zst | docker load
 | `engine.prefill_chunk` | 32768 | Prefill tokens per step while no request is decoding |
 | `engine.prefill_chunk_during_decode` | 8192 | Per-step prefill cap while any request decodes |
 | `speculative.draft_tokens` | 3 | Maximum draft length (adjusted per request) |
+| `generation.sampling.presence_penalty` | 0.0 | Used when a request omits it |
+
+The language-consistency correction is on by default. To turn it off, add `-e NINFER_LANGFIX=0` to the
+`docker run` command above.
 
 ## Rolling back
 

@@ -371,10 +371,15 @@ void project_head(const Tensor& sample, const TextParameters& p, Tensor& logits,
                   MemoryArena& arena, CudaExecutionView cuda) {
     // Q6 MMA at 128 columns takes 2.96 ms against 2.70 ms for FP8; through 64 it is faster.
     constexpr std::int32_t kCompactColumns = 64;
-    if (!p.head_q6 || sample.ne[1] > kCompactColumns)
-        return project_head(sample, p.head, logits, arena, cuda);
-    auto scope = arena.scope();
-    ops::linear(sample, *p.head_q6, logits, p.head.policy, arena, cuda);
+    if (!p.head_q6 || sample.ne[1] > kCompactColumns) {
+        project_head(sample, p.head, logits, arena, cuda);
+    } else {
+        auto scope = arena.scope();
+        ops::linear(sample, *p.head_q6, logits, p.head.policy, arena, cuda);
+    }
+    // Every target distribution (decode, prefill, verify, scoring) is the corrected one, so
+    // speculative acceptance and residual draws stay exact against it.
+    if (p.langfix) ops::langfix_correct(*p.langfix, sample, logits, cuda);
 }
 
 } // namespace ninfer::models::qwen4::execution
