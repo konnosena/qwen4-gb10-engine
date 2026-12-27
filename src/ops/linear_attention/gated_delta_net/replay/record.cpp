@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ninfer/ops/gated_delta_net.h"
 #include "ops/common/host/operands.h"
 #include "ops/linear_attention/gated_delta_net/operands.h"
@@ -21,7 +22,7 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t rows        = q.ne[3];
     const bool registered_heads    = (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
                                   (qk_heads == 8 && value_heads == 24);
-    if (!registered_heads || width < 2 || width > 16 || rows <= 0) {
+    if (!registered_heads || width < 2 || width > 32 || rows <= 0) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
 
@@ -90,8 +91,52 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
     validate_replay_record(q, k, v, g, beta, scale, initial_state, valid_columns, key, delta, alpha,
                            out, execution.device());
     detail::gated_delta_net::launch_recurrent_record(q, k, v, g, beta, scale, initial_state,
-                                                     valid_columns, key, delta, alpha, out,
+                                                     valid_columns, key, delta, alpha, out, {},
                                                      execution.stream());
+}
+
+void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
+                                   const Tensor& g, const Tensor& beta, float scale,
+                                   ConstStateFieldView initial_state, const Tensor& valid_columns,
+                                   GdnRecurrenceRecordView records, Tensor& out,
+                                   const GdnPriorCommit& prior, CudaExecutionView execution) {
+    if (prior.columns.data == nullptr) {
+        gated_delta_net_replay_record(q, k, v, g, beta, scale, initial_state, valid_columns,
+                                      records, out, execution);
+        return;
+    }
+    constexpr const char* kOp      = "gated_delta_net_replay_record";
+    const auto [key, delta, alpha] = ninfer::detail::GdnReplayRecordAccess::planes(records);
+    validate_replay_record(q, k, v, g, beta, scale, initial_state, valid_columns, key, delta, alpha,
+                           out, execution.device());
+    const auto device = execution.device();
+    const std::int32_t rows = q.ne[3];
+    common::operand::tensor(prior.columns, DType::I32, {rows}, 4, kOp, "prior columns", device);
+    common::operand::tensor(prior.keys, DType::BF16, {kStateDim, q.ne[1], q.ne[2], rows}, 8, kOp,
+                            "prior keys", device);
+    common::operand::tensor(prior.alphas, DType::FP32, {v.ne[1], q.ne[2], rows}, 4, kOp,
+                            "prior alphas", device);
+    if (prior.state.records.storage.data != initial_state.records.storage.data ||
+        prior.state.field.tensor.region.offset != initial_state.field.tensor.region.offset ||
+        prior.state.records.byte_offsets.data != initial_state.records.byte_offsets.data)
+        throw std::invalid_argument(std::string(kOp) + ": prior state must alias initial state");
+    const std::array<const Tensor*, 3> priors{&prior.columns, &prior.keys, &prior.alphas};
+    const std::array<const Tensor*, 9> others{&q,   &k,     &v,     &g,  &beta, &valid_columns,
+                                              &key, &delta, &alpha};
+    for (const Tensor* a : priors) {
+        const auto range = common::operand::blocks(*a, kOp);
+        for (const Tensor* b : others)
+            if (b->data != nullptr && common::operand::overlaps(range, common::operand::blocks(*b, kOp)))
+                throw std::invalid_argument(std::string(kOp) + ": prior tensors overlap");
+        if (common::operand::overlaps(range, common::operand::blocks(out, kOp)))
+            throw std::invalid_argument(std::string(kOp) + ": prior tensors overlap");
+    }
+    detail::gated_delta_net::launch_recurrent_record(
+        q, k, v, g, beta, scale, initial_state, valid_columns, key, delta, alpha, out,
+        {static_cast<const std::int32_t*>(prior.columns.data), prior.keys.data,
+         static_cast<const float*>(prior.alphas.data),
+         common::operand::state_field_base<std::byte>(prior.state)},
+        execution.stream());
 }
 
 } // namespace ninfer::ops

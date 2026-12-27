@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ops/linear_attention/gated_delta_net/kernels/transition.cuh"
@@ -27,6 +28,18 @@ __device__ __forceinline__ RecurrentCoordinates coordinates(HeadMap heads, int b
 
 
 enum class Mode { Update, Record };
+
+// Stores the state and returns the value the store represents.
+template <class StateT>
+__device__ __forceinline__ float4 publish_state(StateT* destination, float4 value) {
+    common::store_state_float4(destination, value);
+    if constexpr (std::is_same_v<StateT, float>) {
+        return value;
+    } else {
+        const auto round = [](float x) { return __bfloat162float(__float2bfloat16_rn(x)); };
+        return make_float4(round(value.x), round(value.y), round(value.z), round(value.w));
+    }
+}
 
 template <int Capacity>
 struct alignas(16) Window {
@@ -95,6 +108,43 @@ __device__ __forceinline__ void run(const Access& a, RecurrentCoordinates origin
             const int col  = lane * 4 + p * Lanes * 4;
             const float4 x = common::load_state_float4(source + (c.dv_base + r) * kStateDim + col);
             common::store_vec(state[r] + p * 4, x);
+        }
+    }
+    if constexpr (Record) {
+        // Apply the previous round's committed transitions exactly as that round evaluated
+        // them, publish the result in place, and record this round from the published value.
+        if (const int prior = a.prior_extent(c); prior > 0) {
+            for (int t = 0; t < prior; ++t) {
+                float key[Cols];
+                const auto* key_ptr = a.prior_key_ptr(c, t);
+#pragma unroll
+                for (int p = 0; p < Cols / 4; ++p) {
+                    const auto raw = load_raw_qk_lane(key_ptr, lane * 4 + p * Lanes * 4);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) key[p * 4 + j] = raw.value[j];
+                }
+                normalize<Lanes, Normalize>(key);
+                const float alpha = a.prior_alpha(c, t);
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const float delta = a.prior_delta(c, t, c.dv_base + r);
+#pragma unroll
+                    for (int j = 0; j < Cols; ++j)
+                        state[r][j] = alpha * state[r][j] + delta * key[j];
+                }
+            }
+            auto* destination = a.prior_state_base(c);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+                for (int p = 0; p < Cols / 4; ++p) {
+                    const int col  = lane * 4 + p * Lanes * 4;
+                    const float4 x = publish_state(destination + (c.dv_base + r) * kStateDim + col,
+                                                   common::load_vec<float4>(state[r] + p * 4));
+                    common::store_vec(state[r] + p * 4, x);
+                }
+            }
+            __syncwarp();
         }
     }
     if constexpr (Prefetch) {

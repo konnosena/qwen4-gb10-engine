@@ -69,12 +69,13 @@ struct PleParameters {
     LinearParameters projection;
     ops::PleGateParameters gate;
     Tensor convolution;
-    std::optional<Weight> prefill_projection; // Spark FP8 copy for long prefill chunks
+    std::optional<Weight> prefill_projection; // Spark FP8 copy: long prefill chunks, decode
 };
 
 struct TextParameters {
     Weight embedding;
     LinearParameters head;
+    std::optional<Weight> head_q6; // DGX Spark 6-bit copy for blocks of few columns
     FinalHcParameters final_hc;
     std::vector<BlockParameters> layers;
     std::optional<PleParameters> ple;
@@ -92,6 +93,7 @@ struct MtpParameters {
 struct DynamicConvParameters {
     Tensor base;
     LinearParameters projection;
+    std::optional<Weight> projection_q4; // Q4 copy for proposal blocks of few columns (DGX Spark)
 };
 
 struct DraftLayerParameters {
@@ -99,6 +101,8 @@ struct DraftLayerParameters {
     LinearParameters query_key_value, output, gate_up, down;
     Weight context_key, context_value;
     DynamicConvParameters attention_conv, mlp_conv;
+    // Q4 copies of the projections for proposal blocks of few columns (DGX Spark).
+    std::optional<Weight> query_key_value_q4, output_q4, gate_up_q4, down_q4;
 };
 
 struct DraftParameters {
@@ -108,6 +112,7 @@ struct DraftParameters {
     Weight predecessor_codebook, successor_codebook;
     std::vector<DraftLayerParameters> layers;
     Tensor token_ids{}; // reduced proposal head: global id of each head row (empty = full head)
+    std::optional<Weight> feature_projection_q4; // Q4 copy for decode commits (DGX Spark)
 };
 
 class Parameters {

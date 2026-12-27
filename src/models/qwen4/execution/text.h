@@ -92,5 +92,8 @@ private:
 
 void project_head(const Tensor& sample, const LinearParameters&, Tensor& logits, MemoryArena&,
                   CudaExecutionView);
+// The text head: its 6-bit copy through 64 columns, where it outruns the FP8 rows.
+void project_head(const Tensor& sample, const TextParameters&, Tensor& logits, MemoryArena&,
+                  CudaExecutionView);
 
 } // namespace ninfer::models::qwen4::execution

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/linear_attention/gated_delta_net/replay/launch.h"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear_attention/gated_delta_net/replay/record_io.cuh"
@@ -10,19 +11,22 @@
 
 namespace ninfer::ops::detail::gated_delta_net {
 namespace {
-template <bool Masked, bool GroupStateTiles, bool Prefetch, class StateT>
+// Columns staged by the wide window (single-row copied proposals).
+constexpr int kWideWindowSize = 32;
+
+template <bool Masked, bool GroupStateTiles, bool Prefetch, int Capacity, class StateT>
 __global__ __launch_bounds__(128, 2) void record_kernel(RecordAccess<Masked, StateT> access) {
     extern __shared__ __align__(16) char backing[];
     const auto coord = subgroup::coordinates<GroupStateTiles>(access.heads, blockIdx.y);
     const int valid  = access.active_columns(coord);
     if constexpr (Masked) {
-        if (!valid) {
+        if (!valid && access.prior_extent(coord) == 0) {
             zero_output_suffix(access, coord, 0, access.width);
             return;
         }
     }
     subgroup::run<16, true, subgroup::Mode::Record, Prefetch>(
-        access, coord, valid, reinterpret_cast<subgroup::Window<subgroup::kWindowSize>*>(backing));
+        access, coord, valid, reinterpret_cast<subgroup::Window<Capacity>*>(backing));
 }
 
 template <bool Masked, class StateT>
@@ -30,7 +34,8 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& g, const Tensor& beta, float scale,
                                    ConstStateFieldView initial_state, const Tensor& valid_columns,
                                    const Tensor& key_record, const Tensor& delta_record,
-                                   const Tensor& alpha_record, Tensor& out, cudaStream_t stream) {
+                                   const Tensor& alpha_record, Tensor& out, RecordPrior prior,
+                                   cudaStream_t stream) {
     const auto heads       = HeadMap::of(q.ne[1], v.ne[1]);
     const bool group_tiles = q.ne[3] >= 16;
     dim3 grid(v.ne[1] * (group_tiles ? kStateDim / kBlockDv : 1), 1,
@@ -52,25 +57,32 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         heads,
         q.ne[2],
         scale,
+        prior.columns,
+        static_cast<const __nv_bfloat16*>(prior.keys),
+        prior.alphas,
+        static_cast<StateT*>(prior.states),
     };
     const auto alignment = reinterpret_cast<std::uintptr_t>(q.data) |
                            reinterpret_cast<std::uintptr_t>(k.data) |
                            reinterpret_cast<std::uintptr_t>(v.data);
     for (std::int64_t begin = 0; begin < q.ne[3]; begin += 65535) {
         grid.y            = static_cast<unsigned>(std::min<std::int64_t>(65535, q.ne[3] - begin));
-        const auto submit = [&]<bool Prefetch>() {
-            constexpr auto bytes = Prefetch ? sizeof(subgroup::Window<subgroup::kWindowSize>) : 0;
+        const auto submit = [&]<bool Prefetch, int Capacity>() {
+            constexpr auto bytes = Prefetch ? sizeof(subgroup::Window<Capacity>) : 0;
             if (group_tiles)
-                record_kernel<Masked, true, Prefetch, StateT>
+                record_kernel<Masked, true, Prefetch, Capacity, StateT>
                     <<<grid, block, bytes, stream>>>(access);
             else
-                record_kernel<Masked, false, Prefetch, StateT>
+                record_kernel<Masked, false, Prefetch, Capacity, StateT>
                     <<<grid, block, bytes, stream>>>(access);
         };
-        if ((alignment & 15) == 0)
-            submit.template operator()<true>();
+        const bool wide = q.ne[2] > subgroup::kWindowSize;
+        if ((alignment & 15) == 0 && wide)
+            submit.template operator()<true, kWideWindowSize>();
+        else if ((alignment & 15) == 0)
+            submit.template operator()<true, subgroup::kWindowSize>();
         else
-            submit.template operator()<false>();
+            submit.template operator()<false, subgroup::kWindowSize>();
         if (begin + grid.y < q.ne[3]) access.advance_rows(grid.y);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -82,16 +94,16 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& beta, float scale, ConstStateFieldView initial_state,
                              const Tensor& valid_columns, const Tensor& key_record,
                              const Tensor& delta_record, const Tensor& alpha_record, Tensor& out,
-                             cudaStream_t stream) {
+                             RecordPrior prior, cudaStream_t stream) {
     const auto dispatch = [&]<class StateT>() {
         if (valid_columns.data == nullptr) {
             launch_recurrent_record_fixed<false, StateT>(q, k, v, g, beta, scale, initial_state,
                                                          valid_columns, key_record, delta_record,
-                                                         alpha_record, out, stream);
+                                                         alpha_record, out, prior, stream);
         } else {
             launch_recurrent_record_fixed<true, StateT>(q, k, v, g, beta, scale, initial_state,
                                                         valid_columns, key_record, delta_record,
-                                                        alpha_record, out, stream);
+                                                        alpha_record, out, prior, stream);
         }
     };
     if (initial_state.field.tensor.dtype == DType::BF16)

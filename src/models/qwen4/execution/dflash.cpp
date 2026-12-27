@@ -2,6 +2,7 @@
 #include "models/qwen4/execution/dflash.h"
 
 #include "core/layout.h"
+#include "core/platform.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/embedding.h"
@@ -12,6 +13,8 @@
 #include "ninfer/ops/rmsnorm_pack_tail.h"
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/sequence.h"
+#include "ops/dynamic_grouped_conv/add/launch.h"
+#include "ops/linear/compact_q4/compact_q4.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,8 +67,11 @@ void prepare_branch(const Tensor& residual, const Tensor& norm, float epsilon,
     const auto bytes = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
         residual.ne[0], width, width, batch, batch);
     MemoryArena scratch(bytes ? arena.alloc_bytes(bytes) : MemorySpan{nullptr, 0, cuda.device()});
-    ops::rmsnorm_dynamic_grouped_conv_prepare(
-        residual, norm, epsilon, conv.base, conv.projection.weight, prepared, delta, scratch, cuda);
+    const bool q4 = conv.projection_q4 && ops::rmsnorm_dynamic_grouped_conv_prepare_accepts_q4(
+                                              residual.ne[0], width * batch);
+    ops::rmsnorm_dynamic_grouped_conv_prepare(residual, norm, epsilon, conv.base,
+                                              q4 ? *conv.projection_q4 : conv.projection.weight,
+                                              prepared, delta, scratch, cuda);
 }
 
 void finish_branch(const Tensor& input, const Weight& projection, const DynamicConvParameters& conv,
@@ -87,8 +93,13 @@ Tensor normalized_context(const Parameters& p, MemoryArena& arena, const Tensor&
     auto normalized = arena.alloc(DType::BF16, {h, columns});
     auto scope      = arena.scope();
     auto projected  = arena.alloc(DType::BF16, {h, columns});
-    ops::linear(features.view({features.ne[0], columns}), w.feature_projection.weight, projected,
-                w.feature_projection.policy, arena, cuda);
+    namespace compact = ops::detail::compact_q4;
+    if (w.feature_projection_q4 && compact::projection_supported(*w.feature_projection_q4, columns))
+        compact::projection(features.view({features.ne[0], columns}), *w.feature_projection_q4,
+                            projected, cuda.stream());
+    else
+        ops::linear(features.view({features.ne[0], columns}), w.feature_projection.weight,
+                    projected, w.feature_projection.policy, arena, cuda);
     ops::rmsnorm(projected, w.context_norm, p.profile->config.draft->rms_norm_eps, false,
                  normalized, cuda);
     return normalized;
@@ -153,7 +164,14 @@ void DFlashRun::attention(std::uint32_t layer, const DraftSubmit& submit) {
     const std::array outputs{q.view({g.head_dim * g.query_heads, w * b}),
                              k.view({g.head_dim * g.kv_heads, w * b}),
                              v.view({g.head_dim * g.kv_heads, w * b})};
-    ops::linear_split(prepared.view({h, w * b}), p.query_key_value.weight, outputs, cuda_);
+    namespace compact = ops::detail::compact_q4;
+    const bool compact_qkv =
+        p.query_key_value_q4 && compact::split_supported(*p.query_key_value_q4, w * b);
+    if (compact_qkv)
+        compact::split_projection(prepared.view({h, w * b}), *p.query_key_value_q4, outputs,
+                                  cuda_.stream());
+    else
+        ops::linear_split(prepared.view({h, w * b}), p.query_key_value.weight, outputs, cuda_);
     ops::rmsnorm_rope(outputs_.positions, p.query_norm, p.key_norm, c.rms_norm_eps, c.rope_theta, q,
                       k, cuda_);
     {
@@ -164,6 +182,17 @@ void DFlashRun::attention(std::uint32_t layer, const DraftSubmit& submit) {
         else
             call.execute(inputs_.bucket, cuda_);
     }
+#if NINFER_TARGET_SPARK
+    if (p.output_q4 && compact::projection_supported(*p.output_q4, w * b)) {
+        auto projected = arena.alloc(DType::BF16, {h, w, b});
+        auto columns   = projected.view({h, w * b});
+        compact::projection(out.view({g.head_dim * g.query_heads, w * b}), *p.output_q4, columns,
+                            cuda_.stream());
+        ops::detail::dynamic_grouped_conv::add::launch_h2048_finish(projected, conv.base, delta,
+                                                                    residual_, cuda_.stream());
+        return;
+    }
+#endif
     finish_branch(out.view({g.head_dim * g.query_heads, w, b}), p.output.weight, conv, delta,
                   residual_, arena, cuda_);
 }
@@ -208,7 +237,20 @@ void DFlashRun::mlp(std::uint32_t layer) {
     const auto& conv       = p.mlp_conv;
     prepare_branch(residual_, p.post_attention_norm, c.rms_norm_eps, conv, prepared, delta, arena,
                    cuda_);
-    auto flat = intermediate.view({intermediate.ne[0], w * b});
+    auto flat         = intermediate.view({intermediate.ne[0], w * b});
+#if NINFER_TARGET_SPARK
+    namespace compact = ops::detail::compact_q4;
+    if (p.gate_up_q4 && p.down_q4 && compact::swiglu_supported(*p.gate_up_q4, w * b) &&
+        compact::projection_supported(*p.down_q4, w * b)) {
+        compact::swiglu(prepared.view({h, w * b}), *p.gate_up_q4, flat, cuda_.stream());
+        auto projected = arena.alloc(DType::BF16, {h, w, b});
+        auto columns   = projected.view({h, w * b});
+        compact::projection(flat, *p.down_q4, columns, cuda_.stream());
+        ops::detail::dynamic_grouped_conv::add::launch_h2048_finish(projected, conv.base, delta,
+                                                                    residual_, cuda_.stream());
+        return;
+    }
+#endif
     ops::linear_swiglu(prepared.view({h, w * b}), p.gate_up.weight, flat, p.gate_up.policy, arena,
                        cuda_);
     finish_branch(intermediate, p.down.weight, conv, delta, residual_, arena, cuda_);
@@ -290,6 +332,7 @@ std::size_t draft_workspace_capacity(const ModelProfile& p, int width, int max_b
                                                    buckets, b, width));
                 scratch(arena, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
                                    h, layer.output.k, width, width, b, b));
+                scratch(arena, std::size_t(h) * width * b * sizeof(std::uint16_t));
             }
             {
                 auto scope = arena.scope();
@@ -301,6 +344,7 @@ std::size_t draft_workspace_capacity(const ModelProfile& p, int width, int max_b
                                    gate.qtype, gate.n, gate.k, gate.policy, width * b, width * b));
                 scratch(arena, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
                                    h, layer.down.k, width, width, b, b));
+                scratch(arena, std::size_t(h) * width * b * sizeof(std::uint16_t));
             }
         }
         for (int steps = 1; steps < width; ++steps) {

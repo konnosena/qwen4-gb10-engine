@@ -2,6 +2,8 @@
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/execution/dense_nvfp4.h"
 #include "core/platform.h"
+#include "ops/linear/compact_q4/compact_q4.h"
+#include "ops/linear/requantize/requantize.h"
 #include "ninfer/ops/ple.h"
 
 #include <cstdlib>
@@ -147,6 +149,12 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     const auto& w  = model.definition().weights();
     text.embedding = native_weight(model.weight(w.text.embedding).view);
     text.head      = p.linear({w.text.head});
+    if (NINFER_TARGET_SPARK && text.head.weight.n == 248320 && text.head.weight.k == 2048) {
+        // Every decode step reads the whole head. 6-bit groups of the FP8 rows read 22 % fewer
+        // bytes and keep the scored NLL within 0.1 %; wide blocks keep the FP8 rows.
+        text.head_q6 = ops::detail::requantize::groupwise_from_fp8_rows(text.head.weight,
+                                                                        QType::Q6_G64_FP16);
+    }
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
         text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));
@@ -173,6 +181,20 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.history(m.layer)};
     }
     if (w.draft) draft = p.draft(*w.draft);
+    if (draft && NINFER_TARGET_SPARK) {
+        // The proposal network only shapes acceptance: its few-column projections read Q4 copies.
+        namespace compact = ops::detail::compact_q4;
+        draft->feature_projection_q4 = compact::from_q8(draft->feature_projection.weight);
+        for (auto& layer : draft->layers) {
+            layer.query_key_value_q4 = compact::from_q8(layer.query_key_value.weight);
+            layer.output_q4          = compact::from_q8(layer.output.weight);
+            layer.gate_up_q4         = compact::from_q8(layer.gate_up.weight);
+            layer.down_q4            = compact::from_q8(layer.down.weight);
+            layer.attention_conv.projection_q4 =
+                compact::from_bf16(layer.attention_conv.projection.weight);
+            layer.mlp_conv.projection_q4 = compact::from_bf16(layer.mlp_conv.projection.weight);
+        }
+    }
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
 }
 } // namespace ninfer::models::qwen4::execution

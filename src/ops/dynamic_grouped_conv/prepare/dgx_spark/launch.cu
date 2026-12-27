@@ -1,6 +1,8 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/dynamic_grouped_conv/prepare/launch.h"
 #include "ops/dynamic_grouped_conv/prepare/tma.cuh"
 #include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
+#include "ops/linear/kernels/q4/q4_sliced_k_launch.cuh"
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::prepare {
 namespace {
@@ -72,9 +74,57 @@ void run(const NormSource& source, const Tensor& normalized, const Tensor& base,
     launch_bf16_a16_sliced_k_mma<S>(p, out, InputConvolution<Hidden>{}, stream);
 }
 
+// A Q4 projection keeps the native row order [side,tap,group]; output tiles still take four
+// adjacent coefficient rows of one group.
+template <int Hidden>
+struct GroupedQ4Rows {
+    static constexpr int kOutputRowsPerCta = 16;
+    static constexpr int kGroups           = PrepareGeometry{Hidden}.groups();
+
+    __host__ __device__ int output_rows(int rows) const { return rows; }
+
+    __device__ __forceinline__ int weight_row(int row_begin, int local_row) const {
+        const int row = row_begin + local_row;
+        return (row % 4) * kGroups + row / 4;
+    }
+};
+
+template <int Columns, int Hidden = 2048>
+void run_q4(const NormSource& source, const Tensor& normalized, const Tensor& base,
+            const Weight& projection, Tensor& prepared, Tensor& finish, cudaStream_t stream) {
+    using S = Q4A16SlicedKMmaSchedule<16, (Columns + 7) / 8 * 8, 8, Columns <= 8 ? 2 : 1,
+                                      Cache::cg, Cache::ca, Columns <= 8 ? 6 : 3, Hidden, Columns,
+                                      Q4SlicedKReduction::Pairwise>;
+    const Q4LinearOperands p{static_cast<const __nv_bfloat16*>(normalized.data),
+                             static_cast<const std::uint8_t*>(projection.qdata),
+                             static_cast<const std::uint8_t*>(projection.scales),
+                             PrepareGeometry{Hidden}.coefficient_rows(),
+                             Hidden,
+                             normalized.ne[1] * normalized.ne[2],
+                             Hidden};
+    const FusedOutputs out{static_cast<const __nv_bfloat16*>(source.residual.data),
+                           static_cast<const __nv_bfloat16*>(source.weight.data),
+                           static_cast<const __nv_bfloat16*>(base.data),
+                           static_cast<const float*>(source.inverse.data),
+                           static_cast<__nv_bfloat16*>(prepared.data),
+                           static_cast<__nv_bfloat16*>(finish.data),
+                           normalized.ne[1]};
+    launch_q4_a16_sliced_k_mma<S>(p, out, InputConvolution<Hidden>{}, stream,
+                                  GroupedQ4Rows<Hidden>{});
+}
+
 void launch_h2048(const NormSource& source, const Tensor& normalized, const Tensor& base,
                   const Weight& projection, Tensor& prepared, Tensor& finish, cudaStream_t stream) {
     const int columns = normalized.ne[1] * normalized.ne[2];
+    if (projection.qtype == QType::Q4_G64_FP16) {
+        if (columns <= 4)
+            return run_q4<4>(source, normalized, base, projection, prepared, finish, stream);
+        if (columns <= 8)
+            return run_q4<8>(source, normalized, base, projection, prepared, finish, stream);
+        if (columns <= 16)
+            return run_q4<16>(source, normalized, base, projection, prepared, finish, stream);
+        return run_q4<32>(source, normalized, base, projection, prepared, finish, stream);
+    }
     if (columns <= 8)
         return run<8, 16, 32, 2048>(source, normalized, base, projection, prepared, finish, stream);
     if (columns <= 16)

@@ -251,9 +251,20 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
                 {p.control, p.a_log, p.dt_bias, {b.g, b.beta}}, arena, cuda);
         }
         auto recurrent = b.recurrent.view({vd, vh, t, batch.batch});
-        ops::gated_delta_net_replay_record(
-            q, k, v, b.g.view({vh, t, batch.batch}), b.beta.view({vh, t, batch.batch}), scale,
-            state.recurrent, batch.valid_columns, records.recurrence, recurrent, cuda);
+        if (record->prior_columns.data) {
+            const auto outer = static_cast<std::int32_t>(layer) * record->gdn.spec.record_capacity;
+            const ops::GdnPriorCommit prior{record->prior_columns,
+                                            record->prior_keys.slice(3, outer, batch.batch),
+                                            record->prior_alphas.slice(2, outer, batch.batch),
+                                            state.recurrent};
+            ops::gated_delta_net_replay_record(
+                q, k, v, b.g.view({vh, t, batch.batch}), b.beta.view({vh, t, batch.batch}), scale,
+                state.recurrent, batch.valid_columns, records.recurrence, recurrent, prior, cuda);
+        } else {
+            ops::gated_delta_net_replay_record(
+                q, k, v, b.g.view({vh, t, batch.batch}), b.beta.view({vh, t, batch.batch}), scale,
+                state.recurrent, batch.valid_columns, records.recurrence, recurrent, cuda);
+        }
     } else {
         auto before = states.layer_view(layer, batch.source_offsets);
         auto after  = states.layer_view(layer, batch.destination_offsets);

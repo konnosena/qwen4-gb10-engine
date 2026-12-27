@@ -6,7 +6,35 @@
 
 namespace ninfer::models::qwen4::detail {
 
+namespace {
+// Page mapping updates leave state images alone; copies and clears may read or write them.
+bool moves_records(const context::ContextActions& actions) {
+    return std::any_of(actions.operations.begin(), actions.operations.end(), [](const auto& op) {
+        return !std::holds_alternative<context::MappingUpdate>(op);
+    });
+}
+} // namespace
+
+bool RankProgramImpl::continues_prior(
+    const runtime::ExecutionRequest<ExecutionTypes>& request) const {
+    if (!prior_commit || request.ticket.frame.kind != runtime::FrameKind::Compute ||
+        moves_records(local_actions(request.work.actions, parameters.profile->local.rank)))
+        return false;
+    const auto* work = std::get_if<SpeculativeWork>(&request.work.operation);
+    if (!work || !work->speculative ||
+        static_cast<std::int32_t>(work->speculative->verify_width) != prior_commit->width)
+        return false;
+    const auto& prior = *prior_commit;
+    for (std::size_t b = 0; b < prior.columns.size(); ++b)
+        if (prior.columns[b] &&
+            (b >= work->rows.size() ||
+             work->rows[b].states.at(parameters.profile->local.rank).source != prior.states[b]))
+            return false;
+    return true;
+}
+
 void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request) {
+    if (!continues_prior(request)) complete_prior_commit();
     if (request.ticket.frame.kind == runtime::FrameKind::Context) {
         if (context) throw std::logic_error("Qwen4 context frame is occupied");
         context.emplace(ContextFrame{std::move(request), false});
@@ -36,7 +64,9 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
                 resources.plan.decode_routes->select_route(f.physical, shape.speculative, 0);
         }
     }
-    resources.select_batch(f.physical.rows);
+    resources.select_batch(f.physical.rows,
+                           proposal && proposal->speculative ? proposal->speculative->verify_width
+                                                             : 0);
     f.retirement = f.request.command;
     std::visit(
         [&](const auto& work) {
@@ -309,8 +339,9 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     }
     for (const auto& row : commit.rows)
         f.release_vision |= row.cancelled || row.failed || row.terminal;
-    resources.compute_actions->submit(
-        local_actions(commit.actions, parameters.profile->local.rank));
+    const auto& actions = local_actions(commit.actions, parameters.profile->local.rank);
+    if (moves_records(actions)) complete_prior_commit();
+    resources.compute_actions->submit(actions);
     gpu_timer.record_retirement();
     compute_done.record(cuda.stream());
     f.retirement = command;
@@ -401,6 +432,7 @@ void RankProgramImpl::drain() {
     attempt([&] { resources.synchronize(); });
     compute.reset();
     context.reset();
+    prior_commit.reset();
     events.clear();
     for (auto& resident : bindings) {
         if (resident) attempt([&] { retire_vision(*resident); });

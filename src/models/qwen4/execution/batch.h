@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "models/common/vision/execution.h"
@@ -33,6 +34,9 @@ struct StepUpdate {};
 
 struct VerifyRecords {
     const GdnReplayRecords& gdn;
+    // Previous round's committed prefix and its kept records (ops::GdnPriorCommit), all layers;
+    // empty when commits are folded at commit time.
+    Tensor prior_columns, prior_keys, prior_alphas;
 };
 
 using StateUpdate = std::variant<SequenceState, StepUpdate, VerifyRecords, PackedPrefillState>;

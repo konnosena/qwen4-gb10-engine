@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/gdn_replay_records.h"
@@ -9,6 +10,15 @@
 #include <span>
 
 namespace ninfer::ops {
+
+// Parts of each positive row that a device-table replay writes. A row whose source equals its
+// destination may leave its recurrent state to the next recorded round (GdnPriorCommit), which
+// applies it in place; Deferred later completes rows that were not handed over that way.
+enum class GdnReplayFoldScope : std::uint8_t {
+    All,      // conv tail and recurrent state
+    Commit,   // conv tail; recurrent state only where source and destination differ
+    Deferred, // recurrent state only, where source and destination are equal
+};
 
 struct GdnReplayFoldRow {
     std::int64_t source_offset;
@@ -48,7 +58,8 @@ public:
     // Metadata is contiguous, disjoint from record/state storage, and preserved. Replay
     // consumes its current values; the caller guarantees valid selectors and write separation.
     void execute(const Tensor& source_offsets, const Tensor& destination_offsets,
-                 const Tensor& commit_columns, CudaExecutionView execution) const;
+                 const Tensor& commit_columns, CudaExecutionView execution,
+                 GdnReplayFoldScope scope = GdnReplayFoldScope::All) const;
 
 private:
     GdnReplayRecords records_;

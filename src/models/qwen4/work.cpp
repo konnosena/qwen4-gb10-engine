@@ -138,6 +138,8 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
         return header + actions(rows, span) + 136 + rows * (206 + token_bytes);
     };
     const std::size_t width = shape.verify_drafts() + 1;
+    // A copied proposal verified alone carries up to copy_drafts() drafts in one row.
+    const std::size_t copy_width = shape.copy_drafts() + 1;
     // Presence, target width, proposal geometry, path and optional graph entry.
     constexpr std::size_t route_bytes = 1 + 4 + 4 + 4 + 1 + 1 + 4;
     const auto work =
@@ -145,11 +147,16 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
                       batch * 210 + 20 * chunk,
                   payload(batch, width, 16 + 4 * width) + route_bytes,
+                  payload(1, copy_width, 16 + 4 * copy_width) + route_bytes,
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
-    const auto decision = header + 12 + batch * (20 + 4 * width * ((public_tokens + 31ULL) / 32));
-    const auto commit   = header + 64 + batch * (64 + 20 * rank_count) + actions(batch, width);
+    const auto mask_words = (public_tokens + 31ULL) / 32;
+    const auto decision   = header + 12 +
+                          std::max(batch * (20 + 4 * width * mask_words),
+                                   20 + 4 * copy_width * mask_words);
+    const auto commit = header + 64 + batch * (64 + 20 * rank_count) +
+                        std::max(actions(batch, width), actions(1, copy_width));
     const auto context_rows = sizeof(Work) + sizeof(ContextWork) + sizeof(ResidencyBinding) +
                               4ULL * public_tokens + batch * sizeof(runtime::ResidencyId);
     const auto actions_storage = context::action_batch_storage_capacity() + 128;
@@ -159,7 +166,8 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
             commit,
             context_rows + actions_storage,
             context_rows + rank_count * actions_storage,
-            9 + batch * (33 + 4 * width + 4 * shape.verify_drafts())};
+            9 + std::max(batch * (33 + 4 * width + 4 * shape.verify_drafts()),
+                         33 + 4 * copy_width + 4 * shape.copy_drafts())};
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
@@ -197,7 +205,7 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                                                 g.head_columns,
                                                 g.graph_entry};
             route.validate(shape.speculative,
-                           copied ? shape.verify_drafts() : shape.draft_tokens);
+                           copied ? shape.copy_drafts() : shape.draft_tokens);
             const auto target = described.scheduled_positions;
             // Copied rounds verify eagerly, also beside prepared Graph routes.
             const bool path_valid =
@@ -357,7 +365,7 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     throw std::invalid_argument("Qwen4 speculative work is unavailable");
                 bool any          = false;
                 const bool copied = !operation.copied.empty();
-                const auto limit  = copied ? shape.verify_drafts() : shape.draft_tokens;
+                const auto limit  = copied ? shape.copy_drafts() : shape.draft_tokens;
                 std::size_t drafts = 0;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
                     const auto extent = operation.draft_extents[i];

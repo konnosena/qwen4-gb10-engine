@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "core/gdn_replay_records.h"
 
 #include <array>
@@ -122,6 +123,24 @@ GdnReplayRecordLayout GdnReplayRecordLayout::with_width(std::int32_t width) cons
     narrowed.width = width;
     LayoutBuilder builder;
     auto result                 = plan_gdn_replay_records(builder, narrowed);
+    result.conv.region.offset   = conv.region.offset;
+    result.key_.region.offset   = key_.region.offset;
+    result.delta_.region.offset = delta_.region.offset;
+    result.alpha_.region.offset = alpha_.region.offset;
+    return result;
+}
+
+GdnReplayRecordLayout GdnReplayRecordLayout::with_geometry(std::int32_t width,
+                                                           std::int32_t rows) const {
+    validate_layout(*this);
+    if (width < 1 || rows < 1 || rows > spec.record_capacity ||
+        std::int64_t(width) * rows > std::int64_t(spec.width) * spec.record_capacity)
+        throw std::invalid_argument("GDN replay: requested geometry exceeds record layout");
+    auto reshaped            = spec;
+    reshaped.width           = width;
+    reshaped.record_capacity = rows;
+    LayoutBuilder builder;
+    auto result                 = plan_gdn_replay_records(builder, reshaped);
     result.conv.region.offset   = conv.region.offset;
     result.key_.region.offset   = key_.region.offset;
     result.delta_.region.offset = delta_.region.offset;

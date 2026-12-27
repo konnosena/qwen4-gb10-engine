@@ -199,6 +199,13 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
                 body(p, o, 2,
                      verify_draft_capacity(o.speculative.backend, o.speculative.draft_tokens) + 1,
                      b, false, false, sm_count, offload));
+        if (p.draft && b == 1) {
+            const auto copy = copy_draft_capacity(o.speculative.backend,
+                                                  o.speculative.draft_tokens, o.max_concurrency);
+            if (copy > verify_draft_capacity(o.speculative.backend, o.speculative.draft_tokens))
+                out.verify = std::max(out.verify, body(p, o, 2, dimension(copy + 1), 1, false,
+                                                       false, sm_count, offload));
+        }
         if (p.mtp) {
             out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));

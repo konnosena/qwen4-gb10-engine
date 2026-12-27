@@ -24,7 +24,7 @@ struct RankDownArgs {
     const float* z_scales;            // [tokens][4]
     float* partials;                  // [tokens][4][256] scratch
     const __nv_bfloat16* row_scales;  // [256]
-    std::uint8_t* u_codes;            // [tokens][256]
+    std::uint8_t* u_codes;            // [tokens][256] in fragment order (see the epilogue)
     float* u_scales;                  // [tokens]
     int tokens;
 };
@@ -134,8 +134,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(288, 1)
     }
     __syncthreads();
     // The four stream partials of a token meet in L2: each CTA stages its scaled partial tile in
-    // shared memory and stores it as whole rows; after the cluster barrier CTA c sums tokens
-    // 16c..16c+15 of all four streams.
+    // shared memory and stores the rows the other CTAs finish; after the cluster barrier CTA c
+    // sums tokens 16c..16c+15 of all four streams, its own partial read from shared memory.
     auto* partial = reinterpret_cast<float*>(shared);
     if (warp < 8) {
 #pragma unroll
@@ -154,8 +154,9 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(288, 1)
     }
     __syncthreads();
     if (warp < 8) {
-#pragma unroll 4
-        for (int token = warp; token < kDownTokens; token += 8) {
+#pragma unroll 3
+        for (int i = warp; i < kDownTokens - 16; i += 8) {
+            const int token = i + (i >= 16 * stream ? 16 : 0);
             float* row = a.partials + (std::int64_t(t0 + token) * 4 + stream) * kDownRank;
 #pragma unroll
             for (int h = 0; h < 2; ++h)
@@ -170,12 +171,16 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(288, 1)
         float sum[2][8]{};
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
-            const auto* rows = a.partials + std::int64_t(t0 + stream * 16 + warp * 2 + k) * 4 * kDownRank;
+            const int token = stream * 16 + warp * 2 + k;
+            const auto* rows = a.partials + std::int64_t(t0 + token) * 4 * kDownRank;
 #pragma unroll
             for (int q = 0; q < 4; ++q)
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
-                    const float4 x = __ldcg(reinterpret_cast<const float4*>(rows + q * kDownRank + h * 128 + lane * 4));
+                    const float4 x =
+                        q == stream
+                            ? *reinterpret_cast<const float4*>(partial + token * kDownStride + h * 128 + lane * 4)
+                            : __ldcg(reinterpret_cast<const float4*>(rows + q * kDownRank + h * 128 + lane * 4));
                     sum[k][h * 4] += x.x;
                     sum[k][h * 4 + 1] += x.y;
                     sum[k][h * 4 + 2] += x.z;
@@ -205,13 +210,17 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(288, 1)
             const float multiplier = scale > 0.F ? 1.F / scale : 0.F;
             const int t            = t0 + stream * 16 + warp * 2 + k;
             if (t < a.tokens) {
+                // Fragment order for the up projection: within each 64-byte block of the row,
+                // word 16m + 4c + e holds rank word 16m + 4e + c.
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
+                    const int word = 32 * h + lane, r = word & 15;
+                    const int slot = (word & ~15) | ((r & 3) << 2) | (r >> 2);
                     const std::uint32_t lo = __nv_cvt_float2_to_fp8x2(
                         make_float2(sum[k][h * 4] * multiplier, sum[k][h * 4 + 1] * multiplier), __NV_SATFINITE, __NV_E4M3);
                     const std::uint32_t hi = __nv_cvt_float2_to_fp8x2(
                         make_float2(sum[k][h * 4 + 2] * multiplier, sum[k][h * 4 + 3] * multiplier), __NV_SATFINITE, __NV_E4M3);
-                    *reinterpret_cast<std::uint32_t*>(a.u_codes + std::int64_t(t) * kDownRank + h * 128 + lane * 4) =
+                    *reinterpret_cast<std::uint32_t*>(a.u_codes + std::int64_t(t) * kDownRank + slot * 4) =
                         lo | (hi << 16);
                 }
                 if (lane == 0) a.u_scales[t] = scale;

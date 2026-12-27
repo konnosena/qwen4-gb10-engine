@@ -357,7 +357,7 @@ void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t>
     sample = sample.slice(1, 0, partition_.columns);
     if (logits.data) {
         logits = logits.view({logits.ne[0], batch_.tokens * batch_.batch});
-        project_head(sample, p.head, logits, execution_.workspace, cuda_);
+        project_head(sample, p, logits, execution_.workspace, cuda_);
     }
 }
 
@@ -365,6 +365,16 @@ void project_head(const Tensor& sample, const LinearParameters& head, Tensor& lo
                   MemoryArena& arena, CudaExecutionView cuda) {
     auto scope = arena.scope();
     ops::linear(sample, head.weight, logits, head.policy, arena, cuda);
+}
+
+void project_head(const Tensor& sample, const TextParameters& p, Tensor& logits,
+                  MemoryArena& arena, CudaExecutionView cuda) {
+    // Q6 MMA at 128 columns takes 2.96 ms against 2.70 ms for FP8; through 64 it is faster.
+    constexpr std::int32_t kCompactColumns = 64;
+    if (!p.head_q6 || sample.ne[1] > kCompactColumns)
+        return project_head(sample, p.head, logits, arena, cuda);
+    auto scope = arena.scope();
+    ops::linear(sample, *p.head_q6, logits, p.head.policy, arena, cuda);
 }
 
 } // namespace ninfer::models::qwen4::execution

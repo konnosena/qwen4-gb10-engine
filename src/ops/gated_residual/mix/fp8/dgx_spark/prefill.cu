@@ -138,6 +138,8 @@ HcChainResult launch(Weights w, hc::Operands o, Tensor& x, Tensor* next, MemoryS
     RankDownMaps maps{};
     maps.w = fp8_tma_map(static_cast<const std::uint8_t*>(down.qdata), kDownRank, Hc2048::kTotal,
                          kDownRank, kDownStep);
+    const CUtensorMap up_map =
+        fp8_tma_map(static_cast<const std::uint8_t*>(up.qdata), Hc2048::kTotal, kDownRank, kUpSubtile, 128);
     const bool keep = chain.keep_packed;
     for (int offset = 0; offset < m; offset += kSlabTokens) {
         const int count = std::min(kSlabTokens, m - offset);
@@ -190,11 +192,21 @@ HcChainResult launch(Weights w, hc::Operands o, Tensor& x, Tensor* next, MemoryS
             u.plane_scale  = planes->global_scale;
         }
         {
-            constexpr auto kernel = up_gate_mix;
-            const int bytes       = common::prepare_shared<kUpSharedBytes, kernel, true>();
-            CUDA_CHECK(pdl::launch_dependent({dim3(Hc2048::kWidth / kUpFeatures, common::div_up(count, kUpTokens)),
-                                              dim3(kUpThreads), std::size_t(bytes), stream},
-                                             kernel, u));
+            const bool with_planes = planes != nullptr;
+            const int block        = up_token_block(count, with_planes);
+            const dim3 grid(Hc2048::kWidth / kUpFeatures, common::div_up(up_covered_tokens(count, with_planes), block));
+            const auto submit = [&]<bool X, bool P>() {
+                constexpr auto kernel = up_gate_mix<X, P>;
+                const int bytes       = common::prepare_shared<kUpSharedBytes, kernel, true>();
+                CUDA_CHECK(pdl::launch_dependent({grid, dim3(32 * (block / 16)), std::size_t(bytes), stream}, kernel,
+                                                 up_map, u, block));
+            };
+            if (!with_planes)
+                submit.template operator()<true, false>();
+            else if (u.x)
+                submit.template operator()<true, true>();
+            else
+                submit.template operator()<false, true>();
         }
         (void)first;
     }

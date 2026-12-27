@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/dynamic_grouped_conv/operands.h"
 #include "ops/common/host/operands.h"
 
@@ -20,7 +21,24 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t d0, std::int
     }
 }
 
-void validate_prepare_weight(const Weight& weight, PrepareGeometry geometry) {
+// Q4_G64_FP16 row-split copy in the native row order, K unpadded.
+bool is_prepare_q4(const Weight& weight, PrepareGeometry geometry) {
+    const auto kHidden = geometry.hidden, kCoefficientRows = geometry.coefficient_rows();
+    return weight.qtype == QType::Q4_G64_FP16 && weight.layout == QuantLayout::RowSplit &&
+           weight.scale_dtype == DType::FP16 && weight.group_size == 64 && weight.ndim == 2 &&
+           weight.n == kCoefficientRows && weight.k == kHidden &&
+           weight.padded_shape[1] == kHidden && weight.qhigh == nullptr &&
+           common::operand::aligned(weight.qdata, 16) && common::operand::aligned(weight.scales, 16);
+}
+
+void validate_prepare_weight(const Weight& weight, PrepareGeometry geometry, int columns) {
+    if (weight.qtype == QType::Q4_G64_FP16) {
+        if (!is_prepare_q4(weight, geometry) ||
+            !rmsnorm_dynamic_grouped_conv_prepare_accepts_q4(geometry.hidden, columns))
+            throw std::invalid_argument(
+                "dynamic grouped conv prepare: invalid Q4 kernel_projection_weight");
+        return;
+    }
     const auto kHidden = geometry.hidden, kCoefficientRows = geometry.coefficient_rows();
     const std::uint64_t kPayloadBytes =
         static_cast<std::uint64_t>(kCoefficientRows) * kHidden * sizeof(std::uint16_t);
@@ -79,13 +97,18 @@ void require_prepare_nonoverlap(const Tensor& residual, const Tensor& norm_weigh
                                 const Tensor& base_kernel, const Weight& kernel_projection_weight,
                                 const Tensor& prepared, const Tensor& finish_delta,
                                 const MemoryArena& workspace) {
-    const std::size_t kWeightBytes = static_cast<std::size_t>(kernel_projection_weight.n) *
-                                     kernel_projection_weight.k * sizeof(std::uint16_t);
-    const std::array<common::operand::Range, 7> ranges{{
+    const bool q4 = kernel_projection_weight.qtype == QType::Q4_G64_FP16;
+    const std::size_t kElements =
+        static_cast<std::size_t>(kernel_projection_weight.n) * kernel_projection_weight.k;
+    const std::size_t kWeightBytes = q4 ? kElements / 2 : kElements * sizeof(std::uint16_t);
+    const std::size_t kScaleBytes  = q4 ? kElements / 64 * sizeof(std::uint16_t) : 0;
+    const std::array<common::operand::Range, 8> ranges{{
         common::operand::range(residual.data, residual.bytes(), "dynamic grouped conv"),
         common::operand::range(norm_weight.data, norm_weight.bytes(), "dynamic grouped conv"),
         common::operand::range(base_kernel.data, base_kernel.bytes(), "dynamic grouped conv"),
         common::operand::range(kernel_projection_weight.qdata, kWeightBytes,
+                               "dynamic grouped conv"),
+        common::operand::range(q4 ? kernel_projection_weight.scales : nullptr, kScaleBytes,
                                "dynamic grouped conv"),
         common::operand::range(prepared.data, prepared.bytes(), "dynamic grouped conv"),
         common::operand::range(finish_delta.data, finish_delta.bytes(), "dynamic grouped conv"),
@@ -143,7 +166,7 @@ PrepareGeometry validate_prepare(const Tensor& residual, const Tensor& norm_weig
     common::operand::device(kernel_projection_weight.device, execution.device(), kPrepareOp,
                             "weight");
     common::operand::device(workspace.device(), execution.device(), kPrepareOp, "workspace");
-    validate_prepare_weight(kernel_projection_weight, geometry);
+    validate_prepare_weight(kernel_projection_weight, geometry, width * batch_size);
     require_prepare_nonoverlap(residual, norm_weight, base_kernel, kernel_projection_weight,
                                prepared, finish_delta, workspace);
     return geometry;

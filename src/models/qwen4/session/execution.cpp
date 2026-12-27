@@ -229,7 +229,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             if (copy_round_allowed)
                 (void)s.copy_drafts.propose(
                     s.ledger.view(), s.ledger.input_size(),
-                    std::min({p.shape.verify_drafts(), selection.draft_budget(b), room}), copied);
+                    std::min({p.shape.copy_drafts(), selection.draft_budget(b), room}), copied);
             const auto hard = copied.empty() ? ordinary_hard : std::uint32_t(copied.size());
             limits.push_back({0, hard, hard});
             if (measure_cost) frontiers.push_back(f);
@@ -255,9 +255,9 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             const auto extent = static_cast<std::uint32_t>(copied.size());
             path              = ExecutionPath::Eager;
             tx.round          = speculative::DecodeRoundPlan::freeze(
-                p.shape.speculative, p.shape.verify_drafts(), 1, limits,
+                p.shape.speculative, p.shape.copy_drafts(), 1, limits,
                 speculative::RoundRoute::eager(shape, p.shape.speculative,
-                                               p.shape.verify_drafts(), extent),
+                                               p.shape.copy_drafts(), extent),
                 {extent});
         } else {
             if (!copied.empty()) {

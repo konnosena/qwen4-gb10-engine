@@ -1,7 +1,9 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 #include "models/qwen4/state/continuation.h"
 #include "models/qwen4/execution/mtp.h"
 #include "core/transfer.h"
+#include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sequence.h"
 
@@ -129,10 +131,16 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
 }
 
 void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView& main,
-                                const Tensor& accepted) {
+                                const Tensor& accepted, bool defer) {
     const auto records = resources.main_records(width, batch);
-    resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets, accepted,
-                                         cuda);
+    if (defer) {
+        resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
+                                             accepted, cuda, ops::GdnReplayFoldScope::Commit);
+        keep_prior_records(width, batch);
+    } else {
+        resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets,
+                                             accepted, cuda);
+    }
     ops::qsa_tail_extract(
         resources.states->main_tail(main.source_offsets),
         {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
@@ -141,6 +149,31 @@ void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView
         ops::ple_state_extract(
             resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
             resources.states->ple(main.destination_offsets), main.live_rows, cuda);
+}
+
+void RankProgramImpl::keep_prior_records(int width, int batch) {
+    const auto& records = resources.replay(width).records;
+    const auto planes   = ninfer::detail::GdnReplayRecordAccess::planes(records);
+    const auto prior    = resources.prior_records(width, batch);
+    const auto layers   = static_cast<std::size_t>(records.spec.layers);
+    const auto capacity = static_cast<std::size_t>(records.spec.record_capacity);
+    const auto keep     = [&](const Tensor& from, const Tensor& to) {
+        const auto row = from.bytes() / (layers * capacity);
+        copy_rows_async({to.data, to.bytes(), cuda.device()}, capacity * row,
+                        {from.data, from.bytes(), cuda.device()}, capacity * row,
+                        std::size_t(batch) * row, layers, cuda);
+    };
+    keep(planes.key, prior.keys);
+    keep(planes.alpha, prior.alphas);
+}
+
+void RankProgramImpl::complete_prior_commit() {
+    if (!prior_commit) return;
+    const auto& prior = *prior_commit;
+    resources.replay(prior.width)
+        .fold.execute(prior.sources, prior.destinations, prior.accepted, cuda,
+                      ops::GdnReplayFoldScope::Deferred);
+    prior_commit.reset();
 }
 
 void RankProgramImpl::update_decode_counts(int width, int batch,
@@ -191,10 +224,29 @@ void RankProgramImpl::commit_dflash(const Commit& commit) {
                      resources.ingress().subspan(io.commit_ingress.offset - io.host_region.offset,
                                                  io.commit_ingress.bytes),
                      cuda);
+    const auto width = dimension(f.tokens);
     if (f.graph)
         graphs->commit(*f.graph_route, false, count_tokens);
     else
-        execute_dflash_commit(batch, dimension(f.tokens), count_tokens);
+        execute_dflash_commit(batch, width, count_tokens);
+    if (!defers_commit(width)) return;
+    PriorCommit prior{width, std::vector<std::int32_t>(f.rows.size()),
+                      std::vector<std::int64_t>(f.rows.size()), {}, {}, {}};
+    bool pending = false;
+    for (std::size_t b = 0; b < f.rows.size(); ++b) {
+        const auto source = f.rows[b].states.at(parameters.profile->local.rank).source;
+        prior.states[b]   = dest[b];
+        if (accepted[b] > 0 && source == dest[b]) {
+            prior.columns[b] = accepted[b];
+            pending          = true;
+        }
+    }
+    if (!pending) return;
+    const auto row     = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    prior.sources      = resources.main_batch(width, batch, shape.max_context).source_offsets;
+    prior.destinations = row(io.commit_destination_offsets);
+    prior.accepted     = row(io.batch.accepted_columns);
+    prior_commit       = std::move(prior);
 }
 
 void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tokens,
@@ -204,7 +256,7 @@ void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tok
     const auto accepted      = row(io.batch.accepted_columns);
     auto main                = resources.main_batch(width, batch, shape.max_context);
     main.destination_offsets = row(io.commit_destination_offsets);
-    if (width > 1) fold_main(width, batch, main, accepted);
+    if (width > 1) fold_main(width, batch, main, accepted, defers_commit(width));
     append_dflash_context(main, accepted, {0, static_cast<std::uint32_t>(width)});
     const auto sample = packed_tensor(
         io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});

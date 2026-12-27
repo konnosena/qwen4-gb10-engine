@@ -41,6 +41,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (binding.group) parallel.emplace(binding);
     if (parameters.profile->local.size != (parallel ? parallel->size() : 1))
         throw std::logic_error("Qwen4 Program communication differs from its weight partition");
+    defer_commits = parameters.draft && !parallel && !resources.experts &&
+                    !ple_driver.requires_handoff() && resources.prior_width() > 0;
 }
 
 RankProgramImpl::~RankProgramImpl() {

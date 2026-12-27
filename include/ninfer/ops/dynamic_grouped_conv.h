@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/device.h"
@@ -39,7 +40,8 @@ namespace ninfer::ops {
  *
  * Residual/prepared are contiguous BF16 [H,W,B], norm_weight [H], base_kernel
  * [H,2,2] with axes [channel,tap,side], and finish_delta [G,2,W,B]. The projection
- * weight is contiguous BF16 [4*G,H]. W is in [2,16], B>=1; tensor and weight
+ * weight is contiguous BF16 [4*G,H], or, where the query below accepts it, a Q4_G64_FP16
+ * RowSplit copy of it with unpadded K. W is in [2,16], B>=1; tensor and weight
  * bases are 16-byte aligned. Eps is positive and finite. Position zero has no previous
  * contribution; the Op never reads another request or an earlier round.
  *
@@ -51,6 +53,9 @@ namespace ninfer::ops {
  * Workspace is caller-owned, call-scoped and sized by the query above. The Op does
  * not allocate or retain device memory and has no persistent state effect.
  */
+[[nodiscard]] bool rmsnorm_dynamic_grouped_conv_prepare_accepts_q4(int hidden,
+                                                                  int columns) noexcept;
+
 void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& norm_weight,
                                           float eps, const Tensor& base_kernel,
                                           const Weight& kernel_projection_weight, Tensor& prepared,

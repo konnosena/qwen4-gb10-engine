@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/layout.h"
@@ -31,6 +32,9 @@ public:
     [[nodiscard]] std::size_t payload_bytes() const noexcept;
     // Compact rows within each existing plane. Plane bases and record capacity are preserved.
     [[nodiscard]] GdnReplayRecordLayout with_width(std::int32_t width) const;
+    // `rows` rows of `width` columns within the existing planes (width * rows bounded by the
+    // planned width * capacity). Plane bases are preserved.
+    [[nodiscard]] GdnReplayRecordLayout with_geometry(std::int32_t width, std::int32_t rows) const;
 
 private:
     TensorRegion key_, delta_, alpha_;

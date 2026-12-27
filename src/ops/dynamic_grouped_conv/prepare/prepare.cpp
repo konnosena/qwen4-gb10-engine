@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ops/dynamic_grouped_conv/prepare/launch.h"
@@ -56,6 +57,10 @@ std::size_t rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(int hi
         }
     }
     return maximum;
+}
+
+bool rmsnorm_dynamic_grouped_conv_prepare_accepts_q4(int hidden, int columns) noexcept {
+    return NINFER_TARGET_SPARK && hidden == 2048 && columns >= 1 && columns <= 32;
 }
 
 void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& norm_weight,

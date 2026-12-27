@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ops/common/cuda/reduce.cuh"
@@ -32,6 +33,11 @@ struct RecordAccess {
     HeadMap heads;
     std::int32_t width;
     float scale;
+    // Committed prefix of the previous round (GdnPriorCommit); null when there is none.
+    const std::int32_t* prior_columns = nullptr;
+    const __nv_bfloat16* prior_keys   = nullptr;
+    const float* prior_alphas         = nullptr;
+    StateT* prior_states              = nullptr;
 
     void advance_rows(std::int32_t rows) {
         const auto columns = std::int64_t(rows) * width;
@@ -48,6 +54,39 @@ struct RecordAccess {
         delta_record += values;
         alpha_record += columns * heads.H_v;
         out += values;
+        if (prior_columns) {
+            prior_columns += rows;
+            prior_keys += qk;
+            prior_alphas += columns * heads.H_v;
+        }
+    }
+
+    __device__ __forceinline__ int prior_extent(const RecurrentCoordinates& coord) const {
+        return prior_columns ? prior_columns[coord.batch] : 0;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* prior_key_ptr(const RecurrentCoordinates& coord,
+                                                                  std::int32_t token) const {
+        return prior_keys + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ float prior_alpha(const RecurrentCoordinates& coord,
+                                                 std::int32_t token) const {
+        return prior_alphas[column(coord, token) * heads.H_v + coord.value_head];
+    }
+
+    // The previous round left its deltas in place; each element has one reader and the same
+    // warp overwrites it only after reading.
+    __device__ __forceinline__ float prior_delta(const RecurrentCoordinates& coord, int token,
+                                                 int row) const {
+        return delta_record[(column(coord, token) * heads.H_v + coord.value_head) * kStateDim +
+                            row];
+    }
+
+    __device__ __forceinline__ StateT* prior_state_base(const RecurrentCoordinates& coord) const {
+        return prior_states +
+               initial_offsets[coord.batch] / static_cast<std::int64_t>(sizeof(StateT)) +
+               static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
     }
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {

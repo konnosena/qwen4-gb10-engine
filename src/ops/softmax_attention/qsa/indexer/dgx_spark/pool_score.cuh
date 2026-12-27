@@ -237,7 +237,8 @@ Arguments launch_indexer_pool_score(const Arguments& a, int sms, cudaStream_t st
     const auto view       = IndexerPoolView::in(a.pool_scratch);
     const int pools       = (a.width + kIndexerPool - 1) / kIndexerPool;
     const int groups      = (pools + kPoolScoreWarps - 1) / kPoolScoreWarps;
-    const int splits      = std::max(1, 8 * sms / groups);
+    // One wave of CTAs (two per SM): each quantizes its pools' queries once for more key tiles.
+    const int splits      = std::max(1, 2 * sms / groups);
     kernel<<<dim3(splits, groups), kPoolScoreWarps * 32, shared, stream>>>(a, view, splits);
     auto pooled      = a;
     pooled.positions = view.positions;

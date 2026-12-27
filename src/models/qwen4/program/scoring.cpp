@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 #include "core/transfer.h"
 #include "ninfer/ops/target_logprobs.h"
@@ -34,7 +35,7 @@ void RankProgramImpl::score_next() {
     copy_bytes_async({buffers.targets.data, n * sizeof(TokenId), cuda.device()},
                      {host, n * sizeof(TokenId), Device::cpu(), true}, cuda);
     execution::project_head(f.sample.slice(1, work.first_target_column + f.score_at, n),
-                            parameters.text.head, buffers.logits, resources.workspace, cuda);
+                            parameters.text, buffers.logits, resources.workspace, cuda);
     if (parallel) {
         auto stats    = resources.workspace.alloc(DType::FP32, {3, static_cast<int>(n)});
         auto gathered = resources.workspace.alloc(

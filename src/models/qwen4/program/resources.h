@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "models/qwen4/program/planning.h"
@@ -42,7 +43,8 @@ public:
     [[nodiscard]] QsaCache& pool(std::uint32_t index);
     [[nodiscard]] const QsaCache& pool(std::uint32_t index) const;
 
-    void select_batch(std::uint32_t rows);
+    // `columns`: verified columns per row when they exceed the per-row capacity.
+    void select_batch(std::uint32_t rows, std::uint32_t columns = 0);
 
     [[nodiscard]] const BufferLayout& buffers() const { return buffers_; }
 
@@ -68,12 +70,24 @@ public:
     };
 
     [[nodiscard]] MainRecords main_records(std::int32_t width, std::int32_t batch);
+
+    // Widest round whose committed GDN state update can be deferred; 0 when none can.
+    [[nodiscard]] std::int32_t prior_width() const {
+        return buffers_.gdn_prior_keys ? buffers_.gdn_prior_keys->shape[2] : 0;
+    }
+
+    struct PriorRecords {
+        Tensor columns, keys, alphas;
+    };
+
+    // Prior columns of the selected rows and the kept records of all layers at this width.
+    [[nodiscard]] PriorRecords prior_records(std::int32_t width, std::int32_t batch);
     const ExecutionPlan plan;
 private:
     DeviceContext& device_;
     BufferLayout buffers_;
     std::vector<Replay> replay_widths_;
-    std::uint32_t selected_rows_ = 0;
+    std::uint32_t selected_rows_ = 0, selected_columns_ = 0;
     DeviceBuffer context_, persistent_, workspace_;
     PinnedHostBuffer ingress_, egress_, sampling_, compute_aux_, context_counts_;
     PinnedHostBuffer host_context_;

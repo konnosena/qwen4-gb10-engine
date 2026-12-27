@@ -327,6 +327,10 @@ std::optional<Weight> ple_projection_fp8_weight(const Weight& bf16);
 std::size_t ple_projection_fp8_scratch_bytes(std::int32_t tokens);
 void ple_projection_fp8(const Tensor& x, const Weight& fp8, Tensor& out, void* scratch,
                         CudaExecutionView execution);
+// DGX Spark decode: the same FP8 copy with BF16 activations for at most 32 columns.
+bool ple_projection_fp8_decode_supported(std::int32_t tokens);
+void ple_projection_fp8_decode(const Tensor& x, const Weight& fp8, Tensor& out,
+                               CudaExecutionView execution);
 
 bool ple_gate_conv_add_norm_compact(const PleProjectionView& projected, const Tensor& residual,
                                     const PleGateParameters& parameters,

@@ -4,6 +4,7 @@
 #include <functional>
 #include <cstdlib>
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_prefill.cuh"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_prefill_gate.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_vector.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/tma.cuh"
@@ -24,7 +25,8 @@ constexpr int kPrefillTiles         = 1025;
 namespace contraction               = block_scaled::nvfp4::tma;
 namespace a16                       = grouped::nvfp4::a16;
 
-__device__ void publish(grouped::Groups g, int count, int columns, int* selected) {
+// Returns the offset of the calling expert's assignments.
+__device__ int publish(grouped::Groups g, int count, int columns, int* selected) {
     __shared__ int scan[E / 32];
     const int expert = threadIdx.x;
     g.counts[expert] = count;
@@ -42,6 +44,7 @@ __device__ void publish(grouped::Groups g, int count, int columns, int* selected
         *g.jobs = end_job;
         if (selected) *selected = g.load_range[1] >= kGroupedA4Load;
     }
+    return end - count;
 }
 
 struct SmallGrouping {
@@ -63,10 +66,6 @@ struct SmallGrouping {
     __device__ bool pack(grouped::Groups) const { return true; }
 };
 
-// Arrival count of verify_control's router CTAs. Decode and verify run on one compute stream, so
-// one counter per device suffices; the last router CTA resets it.
-__device__ unsigned verify_control_arrivals;
-
 __device__ __forceinline__ float dot_fp8_eight(uint4 x, uint2 codes, float sum) {
     const unsigned xs[]{x.x, x.y, x.z, x.w};
     const unsigned ws[]{common::fp8_e4m3x2_to_bf16x2_bits(codes.x & 65535),
@@ -87,136 +86,191 @@ __device__ __forceinline__ float dot_fp8_eight(uint4 x, uint2 codes, float sum) 
     return sum + odd;
 }
 
-constexpr int kRouterCtas = Shape::control_rows * 4 / 2; // two row partitions per CTA
-constexpr int kSharedCtas = I / 8;                       // one gate/up row pair per warp
-static_assert(I % 8 == 0);
+// Arrivals of verify_control's router warps. Decode and verify run on one compute stream, so one
+// counter per device suffices; the route CTA resets it.
+__device__ unsigned verify_control_arrivals;
 
-// Verify widths, one launch per MoE layer before the experts:
-//  - router CTAs: router_token_tile's partial scores (two row partitions per CTA, each with the
-//    same four-warp reduction); the last router CTA to arrive then runs select_routes' ranking
-//    and softmax for every token and group_small's grouping, so routes and groups are those of
-//    the separate kernels;
-//  - shared CTAs: the shared expert's FP8 gate/up for every token (one row pair per warp) and
-//    its SwiGLU product, as decode_control_shared computes it for one token.
+constexpr int kVerifyWarps    = 8;
+constexpr int kVerifyTasks    = Shape::control_rows + I; // control rows, then shared row pairs
+constexpr int kVerifyWorkCtas = (kVerifyTasks + kVerifyWarps - 1) / kVerifyWarps;
+static_assert(kVerifyWarps * 32 == E);
+
+// Verify widths, one launch per MoE layer before the experts. Each work warp loads its 4 KiB of
+// weights at once:
+//  - router warps, one control row each: the row's score for every token, summed in the order of
+//    router_token_tile (four partitions of four warps, each warp's four-term chains reduced
+//    across the warp, partitions added in order);
+//  - shared warps, one FP8 gate/up row pair each: the shared expert's SwiGLU product for every
+//    token, as decode_control_shared computes it for one token.
+// CTA 0 waits for the router rows, then runs select_routes' ranking and softmax for every token
+// and group_small's grouping while the shared rows still stream, so routes and groups are those
+// of the separate kernels.
 template <int Tokens>
-__global__ __launch_bounds__(2 * 128) void verify_control(
+__global__ __launch_bounds__(kVerifyWarps * 32, 3) void verify_control(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
     Fp8A16Operands shared, __nv_bfloat16* __restrict__ product, float* scores, int* ids,
     float* alpha, float* beta, TokenValidity validity, ExpertSubsetKind subset, const int* mask,
     grouped::Groups g, SmallGrouping policy, int columns) {
-    constexpr int Partitions = 4, Warps = 4, Rows = Shape::control_rows;
-    static_assert(Tokens <= 8 && E == 2 * 128);
-    __shared__ float partial[2][Warps][Tokens];
-    __shared__ float reduced[Tokens][Rows];
-    __shared__ float selected[8][K];
-    __shared__ int counts[E], ranks[K * Tokens];
-    __shared__ bool last;
-    const int tid = threadIdx.x;
-    if (blockIdx.x >= kRouterCtas) {
-        constexpr int Steps = H / 8 / 32;
-        const int warp = tid >> 5, lane = tid & 31;
-        const int row  = (blockIdx.x - kRouterCtas) * 8 + warp;
-        const auto* gate_codes = shared.codes + std::int64_t(row) * H + lane * 8;
-        const auto* up_codes   = gate_codes + std::int64_t(I) * H;
-        uint2 gc[Steps], uc[Steps];
+    constexpr int Rows = Shape::control_rows, Partitions = 4, Slices = H / 128;
+    constexpr bool RouterFirst = Tokens <= 4;
+    static_assert(Tokens <= 8 && Slices == Partitions * 4);
+    // The warp index read through a shuffle is warp uniform to the compiler (no collective
+    // reconvergence around the shuffles of the roles below).
+    const int tid = threadIdx.x, lane = tid & 31, warp = __shfl_sync(0xffffffff, tid >> 5, 0);
+    if (blockIdx.x) {
+        const int work = gridDim.x - 1;
+        const int task = int(blockIdx.x) - 1 + work * warp;
+        if (task < Rows) {
+            // Slice s = partition * 4 + warp of router_token_tile covers k = s * 128 + lane * 4.
+            // Each round reduces 32 (slice, token) chains across the warp at once: halving
+            // exchanges pair lanes 16, 8, 4, 2, 1 apart like warp_reduce_sum, so each sum is
+            // bit identical, and lane l ends with chain l of the round.
+            constexpr int Padded = Tokens <= 2 ? 2 : Tokens <= 4 ? 4 : 8;
+            constexpr int Round  = 32 / Padded; // slices per round
+            __shared__ float chains[kVerifyWarps][Slices * Padded];
+            const auto* weights = control + std::int64_t(task) * H + lane * 4;
+            uint2 w[Slices];
 #pragma unroll
-        for (int i = 0; i < Steps; ++i) {
-            gc[i] = common::load_vec<uint2>(gate_codes + i * 256);
-            uc[i] = common::load_vec<uint2>(up_codes + i * 256);
+            for (int s = 0; s < Slices; ++s) w[s] = common::load_vec<uint2>(weights + s * 128);
+            // Up to four tokens the other warps of the CTA load after the router rows (which the
+            // ranking waits for) are scored; with more tokens the shared rows' arithmetic needs
+            // the overlap, and they only load after the router rows' loads are issued.
+            if constexpr (!RouterFirst)
+                asm volatile("bar.arrive 1, %0;" ::"n"(kVerifyWarps * 32) : "memory");
+#pragma unroll
+            for (int r = 0; r < Slices / Round; ++r) {
+                float v[32];
+#pragma unroll
+                for (int i = 0; i < Round; ++i) {
+                    const int s = r * Round + i;
+                    const auto w0 = common::bf16x2_bits_to_float2(w[s].x);
+                    const auto w1 = common::bf16x2_bits_to_float2(w[s].y);
+#pragma unroll
+                    for (int t = 0; t < Padded; ++t) {
+                        float sum = 0;
+                        if (t < Tokens) {
+                            const auto input = common::load_vec<uint2>(
+                                x + std::int64_t(t) * H + s * 128 + lane * 4);
+                            const auto x0 = common::bf16x2_bits_to_float2(input.x);
+                            const auto x1 = common::bf16x2_bits_to_float2(input.y);
+                            sum           = fmaf(w0.x, x0.x, 0.0F);
+                            sum           = fmaf(w0.y, x0.y, sum);
+                            sum           = fmaf(w1.x, x1.x, sum);
+                            sum           = fmaf(w1.y, x1.y, sum);
+                        }
+                        v[i * Padded + t] = sum;
+                    }
+                }
+#pragma unroll
+                for (int b = 16, half = 16; b; b >>= 1, half >>= 1) {
+                    const bool upper = lane & b;
+#pragma unroll
+                    for (int j = 0; j < half; ++j) {
+                        const float send = upper ? v[j] : v[j + half];
+                        const float keep = upper ? v[j + half] : v[j];
+                        v[j]             = keep + __shfl_xor_sync(0xffffffff, send, b);
+                    }
+                }
+                chains[warp][r * 32 + lane] = v[0];
+            }
+            __syncwarp();
+            if (lane < Tokens) {
+                float score = 0;
+#pragma unroll
+                for (int p = 0; p < Partitions; ++p) {
+                    float part = 0;
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) part += chains[warp][(p * 4 + q) * Padded + lane];
+                    score += part;
+                }
+                scores[lane * Rows + task] = score;
+                __threadfence();
+            }
+            __syncwarp();
+            if (!lane) {
+                __threadfence();
+                atomicAdd(&verify_control_arrivals, 1);
+            }
+            if constexpr (RouterFirst)
+                asm volatile("bar.arrive 1, %0;" ::"n"(kVerifyWarps * 32) : "memory");
+            return;
         }
-        const float gate_scale = __bfloat162float(shared.scales[row]);
-        const float up_scale   = __bfloat162float(shared.scales[row + I]);
-#pragma unroll 1
-        for (int t = 0; t < Tokens; ++t) {
-            float gate = 0, up = 0;
+        asm volatile("bar.sync 1, %0;" ::"n"(kVerifyWarps * 32) : "memory");
+        if (task < Rows + I) {
+            constexpr int Steps    = H / 8 / 32;
+            const int row          = task - Rows;
+            const auto* gate_codes = shared.codes + std::int64_t(row) * H + lane * 8;
+            const auto* up_codes   = gate_codes + std::int64_t(I) * H;
+            uint2 gc[Steps], uc[Steps];
 #pragma unroll
             for (int i = 0; i < Steps; ++i) {
-                const auto values =
-                    common::load_vec<uint4>(x + std::int64_t(t) * H + (lane + 32 * i) * 8);
-                gate = dot_fp8_eight(values, gc[i], gate);
-                up   = dot_fp8_eight(values, uc[i], up);
+                gc[i] = common::load_vec<uint2>(gate_codes + i * 256);
+                uc[i] = common::load_vec<uint2>(up_codes + i * 256);
             }
-            gate = common::warp_reduce_sum(gate);
-            up   = common::warp_reduce_sum(up);
-            if (!lane)
-                product[t * I + row] =
-                    __float2bfloat16_rn(common::silu(gate * gate_scale) * (up * up_scale));
+            const float gate_scale = __bfloat162float(shared.scales[row]);
+            const float up_scale   = __bfloat162float(shared.scales[row + I]);
+#pragma unroll 1
+            for (int t = 0; t < Tokens; ++t) {
+                float gate = 0, up = 0;
+#pragma unroll
+                for (int i = 0; i < Steps; ++i) {
+                    const auto values =
+                        common::load_vec<uint4>(x + std::int64_t(t) * H + (lane + 32 * i) * 8);
+                    gate = dot_fp8_eight(values, gc[i], gate);
+                    up   = dot_fp8_eight(values, uc[i], up);
+                }
+                gate = common::warp_reduce_sum(gate);
+                up   = common::warp_reduce_sum(up);
+                if (!lane)
+                    product[t * I + row] =
+                        __float2bfloat16_rn(common::silu(gate * gate_scale) * (up * up_scale));
+            }
         }
         return;
     }
-    const int half = tid >> 7, local = tid & 127;
-    const int unit = blockIdx.x * 2 + half;
-    const int row = unit / Partitions, partition = unit % Partitions;
-    const int warp = local >> 5, lane = local & 31;
-    const int k       = partition * (H / Partitions) + local * 4;
-    const auto weight = common::load_vec<uint2>(control + std::int64_t(row) * H + k);
-    const auto w0 = common::bf16x2_bits_to_float2(weight.x);
-    const auto w1 = common::bf16x2_bits_to_float2(weight.y);
-    float accumulator[Tokens];
-#pragma unroll
-    for (int token = 0; token < Tokens; ++token) {
-        const auto input = common::load_vec<uint2>(x + std::int64_t(token) * H + k);
-        const auto x0    = common::bf16x2_bits_to_float2(input.x);
-        const auto x1    = common::bf16x2_bits_to_float2(input.y);
-        float sum          = fmaf(w0.x, x0.x, 0.0F);
-        sum                = fmaf(w0.y, x0.y, sum);
-        sum                = fmaf(w1.x, x1.x, sum);
-        accumulator[token] = fmaf(w1.y, x1.y, sum);
-    }
-#pragma unroll
-    for (int token = 0; token < Tokens; ++token) {
-        const float sum = common::warp_reduce_sum(accumulator[token]);
-        if (!lane) partial[half][warp][token] = sum;
-    }
-    __syncthreads();
-    if (!warp) {
-        if (lane < Tokens) {
-            float sum = 0;
-#pragma unroll
-            for (int w = 0; w < Warps; ++w) sum += partial[half][w][lane];
-            scores[(std::int64_t(lane) * Rows + row) * Partitions + partition] = sum;
+    __shared__ float reduced[Tokens][Rows];
+    __shared__ float selected[8][K];
+    __shared__ int counts[E], ranks[K * Tokens], routes[K * Tokens], offsets[E];
+    if (!tid) {
+        for (;;) {
+            unsigned arrived;
+            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                         : "=r"(arrived)
+                         : "l"(&verify_control_arrivals)
+                         : "memory");
+            if (arrived >= unsigned(Rows)) break;
         }
-        __threadfence();
     }
+    counts[tid] = 0;
     __syncthreads();
-    if (!tid) last = atomicAdd(&verify_control_arrivals, 1) == kRouterCtas - 1;
+    for (int i = tid; i < Tokens * Rows; i += E) reduced[i / Rows][i % Rows] = __ldcg(scores + i);
     __syncthreads();
-    if (!last) return;
-    __threadfence();
-    // select_routes<Shape, true>: the four partition sums of a row, in partition order.
-    const auto* rows = reinterpret_cast<const float4*>(scores);
-#pragma unroll
-    for (int i = tid; i < Tokens * Rows; i += 2 * 128) {
-        const float4 parts = __ldcg(rows + i);
-        float sum          = 0;
-        sum += parts.x;
-        sum += parts.y;
-        sum += parts.z;
-        sum += parts.w;
-        reduced[i / Rows][i % Rows] = sum;
-    }
-    __syncthreads();
-    if (const int token = tid >> 5; token < Tokens) {
+    // select_routes<Shape, true> (an exact sort ranks the same), keeping the ids here.
+    if (const int token = warp; token < Tokens) {
         const bool live = validity.contains(token);
-        routing::select_experts<Shape>(live ? reduced[token] : nullptr, ids + token * K,
-                                       alpha + token * K, beta + token, selected[token], live);
+        routing::select_experts<Shape, true>(live ? reduced[token] : nullptr, routes + token * K,
+                                             alpha + token * K, beta + token, selected[token],
+                                             live);
     }
     __syncthreads();
     // group_small<E, K, kSingleBlock, false> with SmallGrouping.
-    counts[tid] = 0;
-    __syncthreads();
     for (int a = tid; a < K * Tokens; a += E) {
-        const int expert = __ldcg(ids + a);
+        const int expert = routes[a];
+        ids[a]           = expert;
         ranks[a] = expert_in_subset(subset, mask, expert) ? atomicAdd(counts + expert, 1) : -1;
     }
     __syncthreads();
-    policy.publish_groups(g, counts[tid], columns);
+    offsets[tid] = publish(g, counts[tid], columns, policy.selected);
+    if (policy.clear_sum) {
+        auto* sums = reinterpret_cast<float4*>(policy.routed_sum);
+        for (int i = tid; i < Tokens * (H / 4); i += E) sums[i] = {};
+    }
     __syncthreads();
     for (int a = tid; a < K * Tokens; a += E) {
         if (ranks[a] >= 0) {
-            const int e    = __ldcg(ids + a);
+            const int e    = routes[a];
             const int rank = counts[e] == Tokens ? a / K : ranks[a];
-            g.assignments[g.offsets[e] + rank] = a;
+            g.assignments[offsets[e] + rank] = a;
         }
     }
     if (!tid) verify_control_arrivals = 0;
@@ -593,12 +647,12 @@ void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, con
     const float gu = experts.activation_calibration.gate_up.scalar_divisor();
     const float dn = experts.activation_calibration.down.scalar_divisor();
     if constexpr (Columns == 128) {
-        // Prefill slices (T > 1024): cp.async tiles over the token-ordered groups; the down
-        // runs in 8192-token passes (pack_ordered / build_passes in launch_grouped).
+        // Prefill slices (T > 1024): the gate/up is a persistent kernel over (job, row tile)
+        // units; the down is cp.async tiles in 8192-token passes (pack_ordered / build_passes
+        // in launch_grouped).
         namespace prefill = block_scaled::nvfp4::prefill;
         (void)selected;
-        prefill::launch<true, 128, 128, 3, 1>(experts.bank.gate_up, s, gu, dn, alpha, jobs,
-                                              execution.stream(), false, prefill::kWeightLines);
+        prefill::gate_stream::launch(experts.bank.gate_up, s, gu, dn, execution.stream());
         if (before_down) before_down();
         prefill::launch<false, 128, 128, 2, 2>(experts.bank.down, s, gu, dn, alpha, jobs,
                                                execution.stream(), true,
@@ -792,7 +846,7 @@ bool launch_verify_control(const Tensor& x, const MoeWeights& weights,
     const bool a4 = input_codes_a4(experts, s);
     const SmallGrouping policy{a4 ? s.a4_selected : nullptr, e.routed_sum, tokens, !a4};
     const auto launch = [&]<int T>() {
-        verify_control<T><<<kRouterCtas + kSharedCtas, 2 * 128, 0, execution.stream()>>>(
+        verify_control<T><<<1 + kVerifyWorkCtas, kVerifyWarps * 32, 0, execution.stream()>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const __nv_bfloat16*>(weights.control.qdata),
             fp8_a16_operands(x, shared.weights.gate_up.weight),

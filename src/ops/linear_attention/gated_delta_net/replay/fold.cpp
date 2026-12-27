@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ninfer/ops/gdn_replay.h"
 #include "ops/common/host/operands.h"
 #include "ops/linear_attention/gated_delta_net/operands.h"
@@ -10,6 +11,7 @@ namespace ninfer::ops {
 namespace {
 using detail::gated_delta_net::kStateDim;
 using detail::gated_delta_net::kHostFoldRows;
+using detail::gated_delta_net::kWideFoldWidth;
 using ninfer::detail::GdnReplayRecordAccess;
 
 std::array<const Tensor*, 4> record_planes(const GdnReplayRecords& records) {
@@ -21,7 +23,7 @@ void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     (void)detail::gated_delta_net::select_fold_geometry(spec);
-    if (spec.record_capacity <= 0 || spec.width < 2 || spec.width > 16 ||
+    if (spec.record_capacity <= 0 || spec.width < 2 || spec.width > kWideFoldWidth ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
@@ -160,7 +162,8 @@ void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows,
 }
 
 void GdnReplayFoldPlan::execute(const Tensor& source_offsets, const Tensor& destination_offsets,
-                                const Tensor& commit_columns, CudaExecutionView execution) const {
+                                const Tensor& commit_columns, CudaExecutionView execution,
+                                GdnReplayFoldScope scope) const {
     constexpr const char* op = "gdn_replay_fold";
     common::operand::device(records_.conv.device, execution.device(), op, "state/records");
     const auto batch = source_offsets.ne[0];
@@ -187,7 +190,7 @@ void GdnReplayFoldPlan::execute(const Tensor& source_offsets, const Tensor& dest
                 static_cast<const std::int64_t*>(destination_offsets.data) + begin,
                 static_cast<const std::int32_t*>(commit_columns.data) + begin},
             static_cast<std::int32_t>(std::min<std::int64_t>(65535, batch - begin)),
-            static_cast<std::int32_t>(begin), execution.stream());
+            static_cast<std::int32_t>(begin), execution.stream(), scope);
 }
 
 } // namespace ninfer::ops

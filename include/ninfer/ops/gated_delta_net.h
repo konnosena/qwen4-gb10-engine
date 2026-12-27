@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ninfer/ops/ragged.h"
@@ -100,6 +101,29 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    ConstStateFieldView initial_state, const Tensor& valid_columns,
                                    GdnRecurrenceRecordView records, Tensor& out,
                                    CudaExecutionView execution);
+
+/**
+ * The committed prefix of the previous recorded round, not yet applied to the selected state.
+ * columns is device I32 [B]; a positive m[b] says the state selected for row b still holds the S0
+ * of that round, which recorded the same row at the same width T. keys BF16 [128,Hq,T,B] and
+ * alphas FP32 [Hv,T,B] are copies of that round's key and alpha records taken before this round
+ * started; its delta records are still in place. The overload below first evaluates the m[b]
+ * committed transitions, rounds the result to the state dtype, writes it back in place to the
+ * selected field (state aliases initial_state), and then records this round from it. A zero row
+ * reads none of these. The prior tensors are disjoint from every other argument.
+ */
+struct GdnPriorCommit {
+    Tensor columns;
+    Tensor keys;
+    Tensor alphas;
+    StateFieldView state;
+};
+
+void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
+                                   const Tensor& g, const Tensor& beta, float scale,
+                                   ConstStateFieldView initial_state, const Tensor& valid_columns,
+                                   GdnRecurrenceRecordView records, Tensor& out,
+                                   const GdnPriorCommit& prior, CudaExecutionView execution);
 
 
 // Packed recurrence. Q/K are BF16 [128,Hqk,N], V/out BF16 [128,Hv,N], and G/beta

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/operands.h"
 #include "ops/common/host/operands.h"
@@ -105,7 +106,7 @@ void validate_batch_interval(Publication publication, std::int32_t batch, std::i
         throw std::invalid_argument("GDN input update requires one token per row");
     if (batch < 1 || std::int64_t(batch) * last > std::numeric_limits<std::int32_t>::max() ||
         (batch > 1 && last > 16) ||
-        (publication == Publication::Record && (first < 2 || last > 16)))
+        (publication == Publication::Record && (first < 2 || last > (batch == 1 ? 32 : 16))))
         throw std::invalid_argument("GDN convolution: unsupported batch/token interval");
 }
 

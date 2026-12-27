@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 #include "core/transfer.h"
 #include "core/nvtx.h"
@@ -32,6 +33,12 @@ ops::SamplingConfig sampling_config(const ResolvedSamplingParameters& p) {
             .mask              = {}};
 }
 
+execution::VerifyRecords RankProgramImpl::verify_records(int width, int batch) {
+    if (!defers_commit(width)) return {resources.replay(width).records};
+    const auto prior = resources.prior_records(width, batch);
+    return {resources.replay(width).records, prior.columns, prior.keys, prior.alphas};
+}
+
 void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::uint32_t tokens) {
     auto& frame         = *compute;
     const auto& buffers = resources.buffers();
@@ -60,6 +67,19 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         std::fill_n(host(io.rope_positions) + 3 * tokens * b, 3 * tokens, 0);
         host(io.main_tables)[b] = -1;
         host(io.count_slots)[b] = -1;
+    }
+    if (buffers.dflash) {
+        // Hand the previous commit to this verify round when it records the same rows in place;
+        // otherwise complete it before this frame touches the state.
+        auto* prior = host(buffers.dflash->prior_columns);
+        std::fill_n(prior, batch, 0);
+        if (prior_commit && frame.verify && !frame.sequence &&
+            prior_commit->width == static_cast<std::int32_t>(tokens)) {
+            const auto count = std::min<std::size_t>(prior_commit->columns.size(), rows.size());
+            std::copy_n(prior_commit->columns.begin(), count, prior);
+            prior_commit.reset();
+        }
+        complete_prior_commit();
     }
     frame.visible               = 1;
     std::uint32_t active_tokens = 0;
@@ -383,7 +403,7 @@ void RankProgramImpl::prepare_main() {
                                              f.features};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
-        update.emplace<execution::VerifyRecords>(resources.replay(t).records);
+        update.emplace<execution::VerifyRecords>(verify_records(t, batch));
     else if (f.packed)
         update.emplace<execution::PackedPrefillState>(f.packed->ragged);
     else if (f.sequence)
@@ -634,7 +654,7 @@ void RankProgramImpl::prepare_decision() {
                     sample = f.sample;
                 }
                 auto logits = device_tensor(*buffers.logits).slice(1, 0, batch);
-                execution::project_head(sample, parameters.text.head, logits, resources.workspace,
+                execution::project_head(sample, parameters.text, logits, resources.workspace,
                                         cuda);
             }
             sample_forward(batch, f.first_sample);

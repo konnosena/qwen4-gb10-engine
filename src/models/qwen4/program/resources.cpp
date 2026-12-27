@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/resources.h"
 #include "core/startup.h"
 #include "core/transfer.h"
@@ -51,9 +52,13 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
         std::make_unique<context::ContextMigration>(device, *context, mapping_elements);
     if (plan.persistent.buffers.gdn_records) {
         const auto& layout = *plan.persistent.buffers.gdn_records;
-        replay_widths_.reserve(layout.spec.width - 1);
-        for (int w = 2; w <= layout.spec.width; ++w) {
-            GdnReplayRecords records(backing, layout.with_width(w));
+        const auto widest = std::max<int>(layout.spec.width, plan.shape.copy_drafts() + 1);
+        replay_widths_.reserve(widest - 1);
+        for (int w = 2; w <= widest; ++w) {
+            // A copied proposal verified alone records its columns where the other rows' go.
+            GdnReplayRecords records(backing, w <= layout.spec.width
+                                                  ? layout.with_width(w)
+                                                  : layout.with_geometry(w, 1));
             replay_widths_.push_back(
                 {records, ops::GdnReplayFoldPlan(records, states->gdn().all_layers_view({}))});
         }
@@ -154,10 +159,23 @@ Resources::MainRecords Resources::main_records(std::int32_t width, std::int32_t 
                 : Tensor{}};
 }
 
-void Resources::select_batch(std::uint32_t rows) {
-    if (selected_rows_ == rows) return;
-    select_buffer_rows(buffers_, plan.persistent.buffers, rows);
-    selected_rows_ = rows;
+Resources::PriorRecords Resources::prior_records(std::int32_t width, std::int32_t batch) {
+    const auto& keys   = *buffers_.gdn_prior_keys;
+    const auto& alphas = *buffers_.gdn_prior_alphas;
+    return {tensor(buffers_.dflash->prior_columns).slice(0, 0, batch),
+            packed(keys, {keys.shape[0], keys.shape[1], width, keys.shape[3]}),
+            packed(alphas, {alphas.shape[0], width, alphas.shape[2]})};
+}
+
+void Resources::select_batch(std::uint32_t rows, std::uint32_t columns) {
+    const auto& backing  = plan.persistent.buffers;
+    const auto row_width = static_cast<std::uint32_t>(backing.decode.max_positions /
+                                                      backing.batch.live_rows.shape[0]);
+    columns              = columns > row_width ? columns : 0;
+    if (selected_rows_ == rows && selected_columns_ == columns) return;
+    select_buffer_rows(buffers_, backing, rows, columns);
+    selected_rows_    = rows;
+    selected_columns_ = columns;
 }
 
 namespace {

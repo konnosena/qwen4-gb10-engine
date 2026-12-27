@@ -115,7 +115,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         auto& draft         = out.dflash.emplace();
         draft.valid_columns = rows();
         draft.proposal_rows = rows();
-        last_ingress        = draft.proposal_rows;
+        draft.prior_columns = rows();
+        last_ingress        = draft.prior_columns;
     }
     if (c.mtp) {
         auto& mtp         = out.mtp.emplace();
@@ -209,6 +210,16 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
             b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
                 dimension(gdn.conv_channels()), dimension(gdn.key_heads),
                 dimension(gdn.value_heads), dimension(gdn.key_dim), dimension(gdn.value_dim)});
+        if (c.draft) {
+            // DFlash rounds hand their committed state update to the next round.
+            const auto prior = dimension(o.speculative.draft_tokens + 1);
+            const auto outer = static_cast<std::int32_t>(c.text.gdn_layers) * batch;
+            out.gdn_prior_keys =
+                tensor(DType::BF16, {dimension(gdn.key_dim), dimension(gdn.key_heads), prior, outer},
+                       "GDN prior keys");
+            out.gdn_prior_alphas =
+                tensor(DType::FP32, {dimension(gdn.value_heads), prior, outer}, "GDN prior alphas");
+        }
     }
     if (out.dflash) {
         auto& d     = *out.dflash;
@@ -332,11 +343,16 @@ PackedInputLayout packed_input_view(const PackedInputLayout& backing, std::int32
                                backing.raw_tail.has_value());
 }
 
-void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uint32_t rows) {
-    if (!rows || rows > static_cast<std::uint32_t>(backing.batch.live_rows.shape[0]))
+void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uint32_t rows,
+                        std::uint32_t columns) {
+    const auto capacity = static_cast<std::uint32_t>(backing.batch.live_rows.shape[0]);
+    const auto row_width =
+        static_cast<std::uint32_t>(backing.decode.max_positions) / capacity;
+    if (!rows || rows > capacity ||
+        std::uint64_t(rows) * std::max(row_width, columns) > std::uint64_t(row_width) * capacity)
         throw std::invalid_argument("Qwen4 control rows exceed frame capacity");
     const auto n     = dimension(rows);
-    const auto width = backing.decode.max_positions / backing.batch.live_rows.shape[0];
+    const auto width = dimension(std::max(row_width, columns));
     ControlLayout layout(backing.ingress.offset);
     const auto plane = [&](DType dtype, std::initializer_list<std::int32_t> shape) {
         return layout.plane(dtype, shape);
@@ -362,6 +378,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
     if (out.dflash) {
         out.dflash->valid_columns = row();
         out.dflash->proposal_rows = row();
+        out.dflash->prior_columns = row();
     }
     if (out.mtp) {
         out.mtp->previous_rope = plane(DType::I32, {3, n});

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ninfer/ops/sampling.h"
 #include "ops/sampling/kernels/distribution.cuh"
 #include "ops/sampling/kernels/operands.h"
@@ -271,10 +272,13 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     }
     const int extent = drafts.extent(extents[row], d), position = positions[row];
     const auto cfg = configs[row];
-    __shared__ Support supports[16];
-    __shared__ int rejected[16], terminal[16];
-    if (col <= extent) {
-        auto& s = supports[col];
+    // Up to 16 warps; a warp takes columns warp, warp + 16, ... when D exceeds 15.
+    __shared__ Support supports[32];
+    __shared__ int rejected[32], terminal[32];
+    const int warps = static_cast<int>(blockDim.x) / 32;
+    for (int column = col; column <= extent; column += warps) {
+        const int col = column;
+        auto& s       = supports[col];
         distribution(keys, cap, d + 1, batch, ranks, row, col, cfg, s);
         if (!s.size) asm volatile("trap;");
         const int draft = col < extent ? drafts[row][col] : -1;
@@ -339,9 +343,9 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
 }
 
 void check_keys(const Tensor& keys, const SamplingConfig* configs, const char* op, Device device,
-                bool relative_lse = false, bool allow_null_configs = false) {
+                bool relative_lse = false, bool allow_null_configs = false, int max_columns = 16) {
     const int cap = keys.ne[0] - relative_lse;
-    if ((cap != 1 && cap != kSamplerCandidateCap) || keys.ne[1] < 1 || keys.ne[1] > 16 ||
+    if ((cap != 1 && cap != kSamplerCandidateCap) || keys.ne[1] < 1 || keys.ne[1] > max_columns ||
         keys.ne[2] < 1 || keys.ne[3] < 1 || keys.ne[3] > 16)
         throw std::invalid_argument(std::string(op) + ": invalid candidates shape");
     if (!configs) {
@@ -444,14 +448,14 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
                                          Tensor& licensed_counts, const Tensor& live_rows,
                                          CudaExecutionView execution) {
     constexpr const char* op = "accept_vocabulary_candidates_sparse";
-    check_keys(keys, configs, op, execution.device());
+    check_keys(keys, configs, op, execution.device(), false, false, 32);
     const int d = keys.ne[1] - 1, batch = keys.ne[2];
     check_live(live_rows, batch, op, execution.device());
     if (d < 1) throw std::invalid_argument(std::string(op) + ": expected D>=1");
     operand::strided_tensor(drafts, DType::I32, {drafts.ne[0], batch}, 4, op, "drafts",
                             execution.device());
-    if (drafts.ne[0] > 15)
-        throw std::invalid_argument(std::string(op) + ": proposal width exceeds 15");
+    if (drafts.ne[0] > 31)
+        throw std::invalid_argument(std::string(op) + ": proposal width exceeds 31");
     sparse_candidate_plane(candidate_ids, DType::I32, drafts.ne[0], batch, op, "candidate IDs",
                            execution.device());
     sparse_candidate_plane(proposal_q, DType::FP32, drafts.ne[0], batch, op, "proposal q",
@@ -465,7 +469,7 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
                   {&keys, &drafts, &candidate_ids, &proposal_q, &current_extents, &base_positions,
                    &live_rows},
                   configs, batch, op);
-    accept_sparse_kernel<<<batch, (d + 1) * 32, 0, execution.stream()>>>(
+    accept_sparse_kernel<<<batch, std::min(d + 1, 16) * 32, 0, execution.stream()>>>(
         static_cast<const unsigned long long*>(keys.data), keys.ne[0], d, batch, keys.ne[3],
         configs, token_rows(drafts), sparse_proposal(candidate_ids, proposal_q),
         static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),

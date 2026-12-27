@@ -9,8 +9,7 @@
 //
 // Numerics: both MMAs run on E4M3 (m16n8k32) with FP32 accumulation.
 //  * QK^T: Q is quantized to E4M3 with one FP32 scale per row (amax / 448); K stays in its cache
-//    codes and the UE8M0 group exponents are applied exactly to the FP32 partial dot of each
-//    128-dim group.
+//    codes and the UE8M0 group exponents are the block scales of a block-scaled MMA.
 //  * PV: the probabilities (FP32, against the running maximum, <= 1) are scaled by
 //    448 * 2^(e_v - vmax) per token and 128-dim group, where vmax is the warp's running maximum V
 //    exponent, and quantized to E4M3; the accumulator is rescaled exactly when vmax grows and
@@ -83,6 +82,45 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const unsigned (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// QK^T with the K group exponents as UE8M0 block scales of B (lane 4g supplies column g from byte 0
+// of `scale`); the A (query) scales are one.
+__device__ __forceinline__ void mma_e4m3_scaled_keys(float (&c)[4], const unsigned (&a)[4],
+                                                     unsigned b0, unsigned b1, unsigned scale) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3."
+        "f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0, 0}, {%11}, "
+        "{0, 0};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7f7f7f7fu),
+          "r"(scale));
+}
+
+// kv::normalized_hadamard_d256_contiguous_inplace (lane l holds features 8l .. 8l+7) with each lane
+// butterfly as one FMA: peer + sign * value, sign = +1 or -1, rounds exactly as value + peer or
+// peer - value there, so the result is bit-identical.
+__device__ __forceinline__ void hadamard_d256_contiguous(float (&values)[8], int lane) {
+#pragma unroll
+    for (int span = 1; span < 8; span <<= 1) {
+#pragma unroll
+        for (int base = 0; base < 8; base += 2 * span) {
+#pragma unroll
+            for (int i = 0; i < span; ++i) {
+                const float low = values[base + i], high = values[base + i + span];
+                values[base + i]        = __fadd_rn(low, high);
+                values[base + i + span] = __fsub_rn(low, high);
+            }
+        }
+    }
+#pragma unroll
+    for (int stride = 1; stride <= 16; stride <<= 1) {
+        const float sign = (lane & stride) ? -1.f : 1.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            values[i] = __fmaf_rn(sign, values[i], __shfl_xor_sync(0xffffffffu, values[i], stride));
+    }
+#pragma unroll
+    for (float& x : values) x = __fmul_rn(x, 0x1p-4f);
+}
+
 template <KvCacheStorage Storage, bool Ragged>
 __launch_bounds__(kThreads, 2) __global__
     void prefill_kernel(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a,
@@ -124,9 +162,12 @@ __launch_bounds__(kThreads, 2) __global__
     };
     // Each thread copies one 16-byte chunk of the four token rows of one block per tile, for K and
     // for V: block tid / 16, chunk tid % 16; the first thread of each block also fetches its
-    // membership and scales. Rows b*4 + r land at chunk position chunk ^ (row & 7).
+    // membership and scales. K rows b*4 + r land at chunk position chunk ^ (row & 7), V rows at
+    // chunk ^ (row & 7) ^ ((row & 8) >> 1): the transposed V reads address keys k and k + 8 in the
+    // same eight-lane phase.
     const int copy_block = tid >> 4, copy_chunk = tid & 15;
-    const int copy_swizzle = copy_chunk ^ ((copy_block & 1) << 2);
+    const int copy_swizzle  = copy_chunk ^ ((copy_block & 1) << 2);
+    const int value_swizzle = copy_swizzle ^ (((copy_block >> 1) & 1) << 2);
     const std::int64_t key_offset   = head * a.key.head + copy_chunk * 16;
     const std::int64_t value_offset = head * a.value.head + copy_chunk * 16;
     // Copies with no selected token keep their (valid: zero-filled descriptors and page entries
@@ -156,9 +197,11 @@ __launch_bounds__(kThreads, 2) __global__
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int bytes = (member >> (8 * r)) & 0xffu ? 16 : 0;
-            const int dst   = (copy_block * 4 + r) * 256 + ((copy_swizzle ^ r) << 4);
-            common::cp_async_zfill<16, Cache::cg>(&s.kv[st][0][dst], key_src + r * a.key.row, bytes);
-            common::cp_async_zfill<16, Cache::cg>(&s.kv[st][1][dst], value_src + r * a.value.row, bytes);
+            const int row   = (copy_block * 4 + r) * 256;
+            common::cp_async_zfill<16, Cache::cg>(&s.kv[st][0][row + ((copy_swizzle ^ r) << 4)],
+                                                  key_src + r * a.key.row, bytes);
+            common::cp_async_zfill<16, Cache::cg>(&s.kv[st][1][row + ((value_swizzle ^ r) << 4)],
+                                                  value_src + r * a.value.row, bytes);
         }
     };
 
@@ -196,21 +239,40 @@ __launch_bounds__(kThreads, 2) __global__
         }
         common::cp_wait<0>();
         __syncthreads();
+        // Two rows per step (independent chains). Lane l keeps features 8l .. 8l+7 throughout:
+        // the raw words, the BF16 rounding qsa_prepare stores, and the contiguous-layout Hadamard
+        // (the same butterflies and rounding as the strided one), so one 16-byte store per row.
 #pragma unroll 1
-        for (int row = warp; row < 8 * 8; row += kWarps) {
-            const int local = row / 8;
-            auto* slot      = s.prologue.queries + row * 256;
-            float values[8]{};
-            if (live(local)) {
-                const uint4 raw = reinterpret_cast<const uint4*>(slot)[lane];
-                sparse_gqa_raw_query_row(a, raw, s.prologue.rotary[local], slot, lane, values);
-                kv::normalized_hadamard_d256_inplace(values, lane);
-            }
-            __syncwarp();
+        for (int row = warp; row < 8 * 8; row += 2 * kWarps) {
+            uint4 raw[2];
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                slot[common::swizzle_xor_64(row, lane + 32 * i)] =
-                    __half_as_ushort(__float2half_rn(values[i]));
+            for (int h = 0; h < 2; ++h)
+                raw[h] = reinterpret_cast<const uint4*>(s.prologue.queries + (row + h * kWarps) * 256)[lane];
+            unsigned packed_row[2][4];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int local         = (row + h * kWarps) / 8;
+                const unsigned words[4] = {raw[h].x, raw[h].y, raw[h].z, raw[h].w};
+                float x[8];
+                vector_norm_rotate_words<256, true>(words, a.transform.norm, a.transform.epsilon,
+                                                    s.prologue.rotary[local], lane, x);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) x[i] = __bfloat162float(__float2bfloat16_rn(x[i]));
+                hadamard_d256_contiguous(x, lane);
+                const bool any = live(local);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const __half2 pair = __floats2half2_rn(x[2 * i], x[2 * i + 1]);
+                    packed_row[h][i]   = any ? *reinterpret_cast<const unsigned*>(&pair) : 0u;
+                }
+            }
+            __syncwarp(); // every lane has read its raw chunks
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = row + h * kWarps;
+                *reinterpret_cast<uint4*>(s.prologue.queries + r * 256 + common::swizzle_xor_64(r, 8 * lane)) =
+                    make_uint4(packed_row[h][0], packed_row[h][1], packed_row[h][2], packed_row[h][3]);
+            }
         }
         __syncthreads();
     } else {
@@ -283,6 +345,7 @@ __launch_bounds__(kThreads, 2) __global__
     // Key of MMA k slot `lane` in the P fragments: slot 16h + 4l + m holds key
     // 16h + 2l + (m & 1) + 8 (m >> 1).
     const int value_key = 16 * (lane >> 4) + 2 * ((lane >> 2) & 3) + (lane & 1) + 8 * ((lane >> 1) & 1);
+    const int value_key_swizzle = (value_key & 7) ^ ((value_key & 8) >> 1);
 
     // Ring slots: st = t % 3 (K/V, and page entries of t + 3), d2 = (t + 2) % 5, d4 = (t + 4) % 5,
     // d6 = (t + 6) % 5, p1 = (t + 1) % 3 = (t + 4) % 3, p2 = (t + 2) % 3.
@@ -311,25 +374,16 @@ __launch_bounds__(kThreads, 2) __global__
             continue; // neither query of this warp selects a token of this tile
 
         // K: one ldmatrix.b16 per n-block and 64 head dims gives four k-steps of FP8 codes for
-        // key 8j+g. The E4M3 codes convert exactly to FP16; the UE8M0 group scales are powers of
-        // two applied exactly to the FP32 partial dots of each 128-dim group:
-        // score = (dot_lo * 2^(e_lo - e_hi) + dot_hi) * 2^(e_hi - 127).
+        // key 8j+g. The UE8M0 group exponents of key 8j+g (dims 0..127: byte 0 of kexp[j], dims
+        // 128..255: byte 0 of kexp[j] >> 8) are the B block scales of its MMA column, so the FP32
+        // scores come out of the MMAs already scaled.
+        unsigned kexp[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            kexp[j] = *reinterpret_cast<const unsigned short*>(ksc + (8 * j + g) * 2);
         float score[4][4]{};
 #pragma unroll
         for (int c4 = 0; c4 < 4; ++c4) {
-            if (c4 == 2) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned e = *reinterpret_cast<const unsigned*>(ksc + (8 * j + 2 * l) * 2);
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const int lo = int((e >> (16 * c)) & 0xffu), hi = int((e >> (16 * c + 8)) & 0xffu);
-                        const float ratio = __int_as_float((127 + max(-126, min(127, lo - hi))) << 23);
-                        score[j][c] *= ratio;
-                        score[j][c + 2] *= ratio;
-                    }
-                }
-            }
             // ldmatrix.b16 on the FP8 rows: r[j][m] = key 8j+g, bytes 16(4c4+m) + 4l .. +3, i.e.
             // the B fragment {b0, b1} of k-step 2c4 + m/2 is {r[j][m], r[j][m+1]} for m = 0, 2.
             unsigned r[4][4];
@@ -343,17 +397,9 @@ __launch_bounds__(kThreads, 2) __global__
 #pragma unroll
             for (int m = 0; m < 4; m += 2) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) mma_e4m3(score[j], qf[2 * c4 + m / 2], r[j][m], r[j][m + 1]);
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned e = *reinterpret_cast<const unsigned*>(ksc + (8 * j + 2 * l) * 2);
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                const float hi = __int_as_float(((e >> (16 * c + 8)) & 0xffu) << 23);
-                score[j][c] *= hi;
-                score[j][c + 2] *= hi;
+                for (int j = 0; j < 4; ++j)
+                    mma_e4m3_scaled_keys(score[j], qf[2 * c4 + m / 2], r[j][m], r[j][m + 1],
+                                         c4 < 2 ? kexp[j] : kexp[j] >> 8);
             }
         }
 
@@ -482,7 +528,7 @@ __launch_bounds__(kThreads, 2) __global__
         for (int c = 0; c < 16; ++c) {
             unsigned r[4];
             ldmatrix_b8_x2_t(r[0], r[1], r[2], r[3],
-                             common::smem_addr(V + value_key * 256 + ((c ^ (value_key & 7)) << 4)));
+                             common::smem_addr(V + value_key * 256 + ((c ^ value_key_swizzle) << 4)));
             mma_e4m3(acc[2 * c], pa[c >> 3], r[0], r[2]);
             mma_e4m3(acc[2 * c + 1], pa[c >> 3], r[1], r[3]);
         }
@@ -527,8 +573,10 @@ __launch_bounds__(kThreads, 2) __global__
             const float v0  = acc[n][2 * r] * f, v1 = acc[n][2 * r + 1] * f;
             const float g0 = __uint_as_float(gates[r][n] << 16);
             const float g1 = __uint_as_float(gates[r][n] & 0xffff0000u);
-            const float o0 = v0 * __frcp_rn(1.f + common::exp2_approx(-g0 * common::kLog2E));
-            const float o1 = v1 * __frcp_rn(1.f + common::exp2_approx(-g1 * common::kLog2E));
+            // Approximate sigmoid gate (MUFU only): the IEEE reciprocal's range checks would
+            // multiply the straight-line epilogue code several times over.
+            const float o0 = v0 * common::rcp_approx_ftz(1.f + common::exp2_approx_ftz(-g0 * common::kLog2E));
+            const float o1 = v1 * common::rcp_approx_ftz(1.f + common::exp2_approx_ftz(-g1 * common::kLog2E));
             common::store_vec(a.out + base + d, common::pack_bf16x2(o0, o1));
         }
     }

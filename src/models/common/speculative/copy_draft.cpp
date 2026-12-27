@@ -13,7 +13,8 @@ constexpr std::uint32_t kNone         = UINT32_MAX;
 // so they need a longer match to start copying and start narrower.
 constexpr std::uint32_t kPromptContext = 8, kOutputContext = 12, kKeepContext = kGram;
 constexpr std::uint32_t kMaxContext = 64, kCandidates = 16;
-constexpr std::uint32_t kPromptWidth = 8, kOutputWidth = 4, kMaxWidth = kCopyDraftLimit + 1;
+constexpr std::uint32_t kPromptWidth = 8, kOutputWidth = 4;
+constexpr std::uint32_t kMaxWidth = kSingleRowCopyDraftLimit + 1;
 constexpr std::uint32_t kMinDrafts = 2, kMaxPause = 64;
 
 } // namespace

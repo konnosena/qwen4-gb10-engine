@@ -15,7 +15,8 @@ Other GPUs, other models and multi-node setups are out of scope for this reposit
 - Speculative decoding with a DFlash2 drafter (3 draft tokens, adjusted per request). A drafter tuned
   for Japanese with a 64K proposal vocabulary is published separately (see [Models](#models)).
 - Copy-based drafts: when the newest tokens repeat an earlier part of the prompt or the output, the
-  tokens that followed are proposed as drafts (up to 15 per step). Always on; no setting.
+  tokens that followed are proposed as drafts (up to 31 per step when the request is verified alone,
+  15 otherwise). Always on; no setting.
 
 No prebuilt Docker image is distributed. Build the image yourself with `deploy/dgx-spark/build_image.sh`.
 
@@ -113,8 +114,8 @@ edit it and start with `CONFIG=/path/to/qwen4-spark.toml`. See
 | `server.host` / `port` | `127.0.0.1` / 8101 | Use `0.0.0.0` to accept LAN clients |
 | `server.api_key` | unset | When set, Bearer authentication is required |
 
-With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.76 million tokens:
-21 full 262,144-token contexts, or about 180K tokens per request with 32
+With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.77 million tokens:
+22 full 262,144-token contexts, or about 180K tokens per request with 32
 concurrent requests.
 
 ## Performance
@@ -124,11 +125,11 @@ build with the same model. Single measurements; expect about 5% variation.
 
 Prefill, one request, cold cache, prefill chunk 32768:
 
-| Prompt | Baseline tok/s | This engine tok/s | Speedup | TTFT |
+| Prompt (actual tokens) | Baseline tok/s | This engine tok/s | Speedup | TTFT |
 |---|---:|---:|---:|---:|
-| 8K | 8,274 | 16,537 | 2.00x | 0.55 s |
-| 32K | 8,253 | 18,501 | 2.24x | 1.68 s |
-| 128K | 7,706 | 18,340 | 2.38x | 6.72 s |
+| 8K (9,166) | 8,274 | 17,798 | 2.15x | 0.515 s |
+| 32K (31,113) | 8,253 | 19,843 | 2.40x | 1.568 s |
+| 128K (123,164) | 7,706 | 19,675 | 2.55x | 6.260 s |
 
 Decode, total throughput in steady state, Japanese prompts, temperature 1, 1,024 generated tokens per
 request:
@@ -136,22 +137,22 @@ request:
 | Concurrent requests | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
 | Baseline tok/s | 91.2 | 136.6 | 201.6 | 286.5 | 390.0 | 543.5 |
-| This engine tok/s | 113.3 | 164.7 | 235.6 | 339.1 | 477.4 | 685.8 |
-| Speedup | 1.24x | 1.21x | 1.17x | 1.18x | 1.22x | 1.26x |
+| This engine tok/s | 127.9 | 167.6 | 243.8 | 345.0 | 464.0 | 708.4 |
+| Speedup | 1.40x | 1.23x | 1.21x | 1.20x | 1.19x | 1.30x |
 
 Copy-based drafts, one request, temperature 1:
 
 | Task | Without copying tok/s | With copying tok/s |
 |---|---:|---:|
-| Code editing | 154 | 211 |
-| JSON editing | 171 | about 300 |
+| Code editing | 154 | 213 |
+| JSON editing | 171 | 354 |
 
 Japanese prose runs at the same speed. Copied drafts are verified with the same speculative sampling,
 so the output distribution does not change.
 
 ## Quality
 
-The NLL on Japanese and English text differs from the baseline configuration by −0.17% (mean of
+The NLL on Japanese and English text differs from the baseline configuration by −0.16% (mean of
 two runs). The lower-precision paths (NVFP4 prefill projections, BF16 recurrent state, pooled
 sparse-attention selection) are included in this measurement. A 69K-token needle test passes.
 

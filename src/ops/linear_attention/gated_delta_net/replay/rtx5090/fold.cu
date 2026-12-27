@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/linear_attention/gated_delta_net/replay/fold_io.cuh"
 
 namespace ninfer::ops::detail::gated_delta_net {
@@ -154,7 +155,9 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows,
-                        std::int32_t record_begin, cudaStream_t stream) {
+                        std::int32_t record_begin, cudaStream_t stream, GdnReplayFoldScope scope) {
+    if (scope != GdnReplayFoldScope::All)
+        throw std::invalid_argument("gdn_replay_fold: partial scopes are not available here");
     dispatch_replay_fold<FoldLauncher>(records, states, rows, active_rows, record_begin, stream);
 }
 

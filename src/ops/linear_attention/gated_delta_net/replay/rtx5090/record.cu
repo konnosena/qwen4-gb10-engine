@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/linear_attention/gated_delta_net/replay/launch.h"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -129,7 +130,9 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& beta, float scale, ConstStateFieldView initial_state,
                              const Tensor& valid_columns, const Tensor& key_record,
                              const Tensor& delta_record, const Tensor& alpha_record, Tensor& out,
-                             cudaStream_t stream) {
+                             RecordPrior prior, cudaStream_t stream) {
+    if (prior.columns)
+        throw std::invalid_argument("gated_delta_net_replay_record: prior commits are not available here");
     const auto dispatch = [&]<class StateT>() {
         if (valid_columns.data == nullptr) {
             launch_recurrent_record_fixed<false, StateT>(q, k, v, g, beta, scale, initial_state,

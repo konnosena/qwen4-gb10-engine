@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/gdn_replay_records.h"
@@ -46,6 +47,8 @@ struct PackedDraftLayout {
 
 struct DFlashBufferLayout {
     TensorRegion features, valid_columns, proposal_rows, ids, positions;
+    // Per row, the committed columns of the previous round the next verify applies first.
+    TensorRegion prior_columns;
     TensorRegion candidate_ids, proposal_q, window_count, last_columns;
     std::optional<PackedDraftLayout> packed;
 };
@@ -72,6 +75,8 @@ struct BufferLayout {
     QsaRecordLayout main_qsa;
     std::optional<TensorRegion> ple_records;
     std::optional<GdnReplayRecordLayout> gdn_records;
+    // Key and alpha records of the last committed round, kept for its deferred state update.
+    std::optional<TensorRegion> gdn_prior_keys, gdn_prior_alphas;
     std::optional<MtpBufferLayout> mtp;
     std::optional<SpeculativeBufferLayout> speculative;
     std::optional<DFlashBufferLayout> dflash;
@@ -87,7 +92,10 @@ struct BufferLayout {
 [[nodiscard]] PackedInputLayout packed_input_view(const PackedInputLayout&, std::int32_t tokens,
                                                   std::int32_t segments);
 
-void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_t rows);
+// Compacts the per-row control planes for `rows` rows of `columns` verified columns each
+// (zero: the per-row capacity). Wider rows reuse the planes of the absent rows.
+void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_t rows,
+                        std::uint32_t columns = 0);
 
 [[nodiscard]] BufferLayout plan_buffers(LayoutBuilder&, const Config&, const EngineOptions&,
                                         std::uint32_t chunk, std::uint32_t public_tokens,

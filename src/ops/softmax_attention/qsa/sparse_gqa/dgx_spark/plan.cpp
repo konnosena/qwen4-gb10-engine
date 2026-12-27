@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/softmax_attention/qsa/sparse_gqa/dgx_spark/plan.h"
 
 #include <algorithm>
@@ -47,10 +48,20 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
             const bool one_wave = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
                                   bucket >= ContextBucket::K64 && groups <= 16 &&
                                   tokens % SparseGqaUnionTile::queries == 0;
-            const int splits = queries < direct
-                                   ? int(std::clamp<std::int64_t>(
-                                         std::int64_t(one_wave ? 1 : 2) * sms / groups, 1, 8))
-                                   : 1;
+            int splits = queries < direct
+                             ? int(std::clamp<std::int64_t>(
+                                   std::int64_t(one_wave ? 1 : 2) * sms / groups, 1, 8))
+                             : 1;
+            if (queries < direct && !one_wave) {
+                // The dense union kernel holds one CTA per SM. When groups * splits leaves a
+                // partial last wave (e.g. 64 groups on 48 SMs), a larger split count that
+                // finishes in fewer whole-wave equivalents wins.
+                const auto waves = [&](int s) {
+                    return double((groups * s + sms - 1) / sms) / s;
+                };
+                for (int s = splits + 1; s <= 8; ++s)
+                    if (waves(s) < waves(splits) - 1e-9) splits = s;
+            }
             return {rows, splits, SparseGqaInstance::BlockUnion, splits > 1};
         }
         if (tokens >= 8 && queries >= direct) return {16, 1, SparseGqaInstance::Grouped, false};

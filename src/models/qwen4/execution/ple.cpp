@@ -27,6 +27,8 @@ void ple(const Tensor& embedding, const TextConfig& c, const PleParameters& p,
         if (fp8)
             ops::ple_projection_fp8(x, *p.prefill_projection, buffers.projection,
                                     buffers.gated.data, cuda);
+        else if (p.prefill_projection && !packed && ops::ple_projection_fp8_decode_supported(m))
+            ops::ple_projection_fp8_decode(x, *p.prefill_projection, buffers.projection, cuda);
         else
             ops::linear(x, p.projection.weight, buffers.projection, p.projection.policy, arena,
                         cuda);

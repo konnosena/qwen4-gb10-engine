@@ -1,14 +1,18 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
+#include "ninfer/ops/gdn_replay.h"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::gated_delta_net {
 inline constexpr std::int32_t kHostFoldRows = 8;
+// Widest record a fold replays (single-row copied proposals).
+inline constexpr std::int32_t kWideFoldWidth = 32;
 
 enum class FoldGeometryId { Layers48Heads48, Layers30Heads32, Layers36Heads48, Layers36Heads24 };
 
@@ -43,17 +47,26 @@ struct GdnReplayFoldDeviceRows {
     const std::int32_t* columns;
 };
 
+// Device pointers of a committed prefix applied before recording; all null when there is none.
+struct RecordPrior {
+    const std::int32_t* columns = nullptr;
+    const void* keys            = nullptr;
+    const float* alphas         = nullptr;
+    void* states                = nullptr;
+};
+
 void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                              const Tensor& beta, float scale, ConstStateFieldView initial_state,
                              const Tensor& valid_columns, const Tensor& key_record,
                              const Tensor& delta_record, const Tensor& alpha_record, Tensor& out,
-                             cudaStream_t stream);
+                             RecordPrior prior, cudaStream_t stream);
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                         std::int32_t record_begin, cudaStream_t stream);
 void launch_replay_fold(const GdnReplayRecords&, LinearAttentionStateAllLayersView,
                         const GdnReplayFoldDeviceRows&, std::int32_t active_rows,
-                        std::int32_t record_begin, cudaStream_t);
+                        std::int32_t record_begin, cudaStream_t,
+                        GdnReplayFoldScope scope = GdnReplayFoldScope::All);
 
 } // namespace ninfer::ops::detail::gated_delta_net

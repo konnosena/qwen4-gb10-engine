@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 
 #include "core/nvtx.h"
@@ -128,7 +129,8 @@ execution::TextRun main_run(RankProgramImpl& p, execution::BatchView batch, Cuda
                                              main_outputs(p, batch).conditioning,
                                              p.draft_features(batch)};
     execution::StateUpdate update = execution::StepUpdate{};
-    if (batch.tokens > 1) update.emplace<execution::VerifyRecords>(r.replay(batch.tokens).records);
+    if (batch.tokens > 1)
+        update.emplace<execution::VerifyRecords>(p.verify_records(batch.tokens, batch.batch));
     return execution::TextRun(p.parameters, execution, batch, update, cuda);
 }
 
@@ -150,7 +152,7 @@ GraphBody bind_head(RankProgramImpl& p, execution::BatchView batch, const Tensor
     auto logits =
         r.packed(*r.buffers().logits, {dimension(p.parameters.profile->local.vocabulary), columns});
     return [&p, hidden = sample.view({sample.ne[0], columns}), logits]() mutable {
-        execution::project_head(hidden, p.parameters.text.head, logits, p.resources.workspace,
+        execution::project_head(hidden, p.parameters.text, logits, p.resources.workspace,
                                 p.cuda);
     };
 }
@@ -393,13 +395,18 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         return initialize_graphs(GraphPreparationMode::Capture);
     }
     nvtx::ScopedRange range(nvtx::Name::CudaGraphPrepare, nvtx::Category::Graph);
+    complete_prior_commit();
     GraphPreparation observation(device, mode);
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
     const auto speculative = shape.speculative;
+    // DFlash2 drafts in a graph of its own: its short launch starts the drafter sooner after the
+    // commit than the fused drafter and target graph, whose long launch then overlaps the drafter.
+    const bool separate_proposal = speculative == SpeculativeBackend::DFlash2;
     graphs = std::make_unique<models::DecodeGraphSuite>(
-        device, resources.workspace, speculative, ple_driver.requires_handoff(),
-        parallel ? &*parallel : nullptr, resources.experts.get());
+        device, resources.workspace, speculative,
+        ple_driver.requires_handoff() || separate_proposal, parallel ? &*parallel : nullptr,
+        resources.experts.get());
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);
     execution::BatchView main;
@@ -501,6 +508,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
 }
 
 void RankProgramImpl::release_graphs() {
+    complete_prior_commit();
     resources.synchronize();
     graphs.reset();
     graph_inputs.reset();

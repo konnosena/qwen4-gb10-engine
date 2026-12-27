@@ -44,6 +44,93 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
     constexpr int slots = 2048;
     __shared__ int ids[slots], used, written;
     __shared__ unsigned masks[slots], active;
+    {
+        // Pooled selections: every live query's list is the widest live query's list (the
+        // reference) restricted to the blocks the query has completed, in the same order (the
+        // pooled expansion). Then the union is the reference list, each block selected in full
+        // by the queries that completed it, plus the partial tail blocks (merged into the list
+        // where present): no hashing. Any other shape takes the hash table below.
+        __shared__ int list_count[Tile::queries], list_size[Tile::queries],
+            list_complete[Tile::queries];
+        __shared__ unsigned list_live, list_merged;
+        if (!tid) list_live = list_merged = 0;
+        if (!lane) {
+            list_count[m]    = work.count;
+            list_size[m]     = work.size;
+            list_complete[m] = work.complete;
+        }
+        __syncthreads();
+        if (!lane && work.size) atomicOr(&list_live, 1u << m);
+        __syncthreads();
+        const unsigned lives = list_live;
+        const int reference  = 31 - __clz(lives);
+        const int count      = list_count[reference];
+        const auto* list     = a.ids + (first + reference) * 512;
+        bool same            = true;
+        if (work.size) {
+            // The warp's own list is staged in the (still unused) hash table, 512 ids per warp,
+            // and the reference list read into registers: no dependent global loads.
+            int* own = m < 4 ? ids + m * 512 : reinterpret_cast<int*>(masks) + (m - 4) * 512;
+            same     = work.count != work.complete && work.count <= 512;
+            int reference_ids[16];
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const int i = 32 * k + lane;
+                if (i < work.count) own[i] = a.ids[q * 512 + i];
+                reference_ids[k] = i < count ? list[i] : 0;
+            }
+            __syncwarp();
+            int pos = 0;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const int i         = 32 * k + lane;
+                const int id        = reference_ids[k];
+                const bool keep     = i < count && id < work.complete;
+                const unsigned kept = __ballot_sync(~0u, keep);
+                const int at        = pos + __popc(kept & ((1u << lane) - 1u));
+                if (keep) same = same && at < work.count && own[at] == id;
+                pos += __popc(kept);
+            }
+            same = same && pos == work.count;
+        }
+        if (__syncthreads_and(__all_sync(~0u, same))) {
+            for (int i = tid; i < count; i += blockDim.x) {
+                const int id  = list[i];
+                unsigned mask = 0;
+#pragma unroll
+                for (int k = 0; k < Tile::queries; ++k) {
+                    if (!((lives >> k) & 1u)) continue;
+                    const int tail = list_size[k] % 4;
+                    if (id < list_complete[k]) {
+                        mask |= 0x01010101u << k;
+                    } else if (id == list_complete[k] && tail) {
+                        mask |= (0x01010101u << k) & (~0u >> ((4 - tail) * 8));
+                        atomicOr(&list_merged, 1u << k);
+                    }
+                }
+                tile.blocks[i] = {id, mask};
+            }
+            __syncthreads();
+            if (!tid) {
+                // Unmerged tails ascend with the query; equal blocks share one descriptor.
+                int total = count, last = -1;
+                for (int k = 0; k < Tile::queries; ++k) {
+                    const int tail = list_size[k] % 4;
+                    if (!((lives >> k) & 1u) || !tail || ((list_merged >> k) & 1u)) continue;
+                    const unsigned mask = (0x01010101u << k) & (~0u >> ((4 - tail) * 8));
+                    if (list_complete[k] == last) {
+                        tile.blocks[total - 1].membership |= mask;
+                    } else {
+                        last                 = list_complete[k];
+                        tile.blocks[total++] = {last, mask};
+                    }
+                }
+                tile.count = total;
+                tile.live  = lives;
+            }
+            return;
+        }
+    }
     for (int i = tid; i < slots; i += blockDim.x) {
         ids[i]   = -1;
         masks[i] = 0;

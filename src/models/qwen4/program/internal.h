@@ -130,7 +130,15 @@ public:
     void commit_dflash(const Commit&);
     void execute_dflash_commit(int batch, int width, bool count_tokens,
                                const SectionRecorder& count_record = {});
-    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted);
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
+                   bool defer = false);
+    [[nodiscard]] bool defers_commit(int width) const {
+        return width > 1 && defer_commits && width <= resources.prior_width();
+    }
+    [[nodiscard]] execution::VerifyRecords verify_records(int width, int batch);
+    void keep_prior_records(int width, int batch);
+    [[nodiscard]] bool continues_prior(const runtime::ExecutionRequest<ExecutionTypes>&) const;
+    void complete_prior_commit();
     void update_decode_counts(int width, int batch, const SectionRecorder&, bool count_tokens);
     void prepare_main();
     void read_drafts(const execution::BatchView&, const StreamSectionRecorder& readback = {},
@@ -215,6 +223,16 @@ public:
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     bool drained = false;
+    // A DFlash commit leaves the recurrent state of rows updated in place to the next verify
+    // round, which applies it while it reads the state. Anything else completes it first.
+    struct PriorCommit {
+        std::int32_t width = 0;
+        std::vector<std::int32_t> columns;
+        std::vector<std::int64_t> states;
+        Tensor sources, destinations, accepted;
+    };
+    bool defer_commits = false;
+    std::optional<PriorCommit> prior_commit;
 };
 
 [[nodiscard]] ops::SamplingConfig sampling_config(const ResolvedSamplingParameters&);

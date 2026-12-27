@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 #include "ops/common/cuda/pipeline.cuh"
 
@@ -196,6 +197,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
     common::cp_wait<0>();
     __syncthreads();
     constexpr bool kPairwise = Schedule::kReduction == Q4SlicedKReduction::Pairwise;
+    // A collective epilogue (kSlicedTile) runs on every CTA thread over the reduced FP32 tile
+    // [T][R] (row fastest). The tile reuses warp 0's partial slot, which pairing leaves unused.
+    constexpr bool kCollective = requires { Epilogue::kSlicedTile; };
+    static_assert(!kCollective || kPairwise);
+    float* const tile = &shared.partial[0][0][0][0][0];
     if (!kPairwise || (warp & 1) != 0) {
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
@@ -254,7 +260,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                 const int r0        = row_begin + mi * 16 + gid;
                 const int t0        = token0 + ni * 8 + 2 * lid;
                 const int token_end = token_begin + min(tokens, token0 + Schedule::kTokenCapacity);
-                if constexpr (requires {
+                if constexpr (kCollective) {
+                    const int r = mi * 16 + gid, t = ni * 8 + 2 * lid;
+                    tile[t * R + r]           = sum.x;
+                    tile[(t + 1) * R + r]     = sum.y;
+                    tile[t * R + r + 8]       = sum.z;
+                    tile[(t + 1) * R + r + 8] = sum.w;
+                } else if constexpr (requires {
                                   epilogue.store_fragment(output, r0, token_begin + t0, sum, rows,
                                                           token_end);
                               }) {
@@ -277,6 +289,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                 }
             }
         }
+    }
+    if constexpr (kCollective) {
+        __syncthreads();
+        epilogue.template finish_sliced_tile<Schedule>(
+            output, tile, row_begin, token_begin + token0, rows,
+            token_begin + min(tokens, token0 + Schedule::kTokenCapacity));
     }
 }
 

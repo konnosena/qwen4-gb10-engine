@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/linear_attention/gated_delta_net/replay/fold_io.cuh"
 
 #include <type_traits>
@@ -9,9 +10,9 @@ constexpr int kFoldLanes = 8;
 template <int Tiles>
 inline constexpr int kFoldThreads = (kStateDim / Tiles) * kFoldLanes;
 
-template <bool Sequential, int TileRows>
+template <bool Sequential, int TileRows, int Width>
 __device__ __forceinline__ void fold_subgroup(float4 (&state)[32 / kFoldLanes],
-                                              const FoldWindow<TileRows>& sm, int subgroup,
+                                              const FoldWindow<TileRows, Width>& sm, int subgroup,
                                               int lane, int commit) {
     constexpr int Vectors = 32 / kFoldLanes;
     if constexpr (!Sequential) {
@@ -32,7 +33,7 @@ __device__ __forceinline__ void fold_subgroup(float4 (&state)[32 / kFoldLanes],
     }
 }
 
-template <int Tiles, class Geometry, class Rows, class StateT>
+template <int Tiles, int Width, class Geometry, class Rows, class StateT>
 __global__ __launch_bounds__(kFoldThreads<Tiles>, 2) void subgroup_fold_kernel(
     const __grid_constant__ FoldAccess<Geometry, Rows, StateT> access) {
     constexpr int TileRows = kStateDim / Tiles;
@@ -45,14 +46,21 @@ __global__ __launch_bounds__(kFoldThreads<Tiles>, 2) void subgroup_fold_kernel(
     const auto row = fold_row(access.rows, batch, commit);
     const auto column =
         (std::int64_t(layer) * access.record_capacity + access.record_begin + batch) * access.width;
+    const bool publish = access.scope != GdnReplayFoldScope::Deferred;
+    if (!fold_recurrent(access.scope, row.source_offset == row.destination_offset)) {
+        if (publish && tid < 32 && tile == 0)
+            access.publish_conv(layer, head, tid, commit, column, row);
+        return;
+    }
     auto* layer_state = access.recurrent_layer0 + layer * access.recurrent_layer_stride;
     const int offset  = (head * kStateDim + tile * TileRows + subgroup) * kStateDim;
     const StateT* source =
         layer_state + row.source_offset / static_cast<std::int64_t>(sizeof(StateT)) + offset;
     StateT* destination =
         layer_state + row.destination_offset / static_cast<std::int64_t>(sizeof(StateT)) + offset;
-    __shared__ FoldWindow<TileRows> sm;
-    // With at most 16 columns, one 16-byte copy per participating thread stages the tile.
+    static_assert(Width <= 32 && Width <= TileRows);
+    __shared__ FoldWindow<TileRows, Width> sm;
+    // With at most 32 columns, one 16-byte copy per participating thread stages the tile.
     if (tid < commit * (TileRows / 4)) {
         const int t = tid / (TileRows / 4), col = tid % (TileRows / 4) * 4;
         common::cp_async<16, Cache::cg>(sm.delta[t] + col,
@@ -107,7 +115,7 @@ __global__ __launch_bounds__(kFoldThreads<Tiles>, 2) void subgroup_fold_kernel(
 #pragma unroll
     for (int p = 0; p < Vectors; ++p)
         common::store_state_float4(destination + (p * kFoldLanes + lane) * 4, state[p]);
-    if (tid < 32 && tile == 0) access.publish_conv(layer, head, tid, commit, column, row);
+    if (publish && tid < 32 && tile == 0) access.publish_conv(layer, head, tid, commit, column, row);
 }
 
 struct FoldLauncher {
@@ -118,7 +126,11 @@ struct FoldLauncher {
         constexpr int tiles =
             Geometry::kValueHeads == 32 && std::is_same_v<StateT, __nv_bfloat16> ? 2 : 4;
         const dim3 grid(Geometry::kValueHeads * tiles, active_rows, Geometry::kLayers);
-        subgroup_fold_kernel<tiles><<<grid, kFoldThreads<tiles>, 0, stream>>>(access);
+        if (access.width > kFoldWidth)
+            subgroup_fold_kernel<tiles, kWideFoldWidth>
+                <<<grid, kFoldThreads<tiles>, 0, stream>>>(access);
+        else
+            subgroup_fold_kernel<tiles, kFoldWidth><<<grid, kFoldThreads<tiles>, 0, stream>>>(access);
     }
 };
 } // namespace
@@ -131,8 +143,9 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows,
-                        std::int32_t record_begin, cudaStream_t stream) {
-    dispatch_replay_fold<FoldLauncher>(records, states, rows, active_rows, record_begin, stream);
+                        std::int32_t record_begin, cudaStream_t stream, GdnReplayFoldScope scope) {
+    dispatch_replay_fold<FoldLauncher>(records, states, rows, active_rows, record_begin, stream,
+                                       scope);
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

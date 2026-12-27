@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/graph_inputs.h"
 
 #include "core/transfer.h"
@@ -124,6 +125,7 @@ void GraphInputs::stage_proposal(execution::BatchView call, std::uint32_t depth,
         }
         write(io.dflash->valid_columns, block_columns);
         write(io.dflash->proposal_rows, proposal_rows);
+        write(io.dflash->prior_columns, std::vector<std::int32_t>(call.batch, 0));
     }
     write(io.speculative->extents, extents);
     write_values<std::int32_t>(call.valid_columns, columns, owner_.cuda);

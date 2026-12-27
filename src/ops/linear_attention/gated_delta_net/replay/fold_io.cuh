@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include <cfloat>
@@ -50,6 +51,7 @@ struct FoldAccess {
     int width;
     Rows rows;
     int record_begin;
+    GdnReplayFoldScope scope;
 
     __device__ __forceinline__ const __nv_bfloat16* key_ptr(std::int64_t column, int head) const {
         constexpr int group = Geometry::kValueHeads / Geometry::kQkHeads;
@@ -91,12 +93,17 @@ struct FoldAccess {
     }
 };
 
-template <int TileRows>
+// Whether a row's recurrent state is written under the scope.
+__device__ __forceinline__ bool fold_recurrent(GdnReplayFoldScope scope, bool in_place) {
+    return scope == GdnReplayFoldScope::All || (scope == GdnReplayFoldScope::Commit) != in_place;
+}
+
+template <int TileRows, int Width = kFoldWidth>
 struct alignas(16) FoldWindow {
-    float delta[kFoldWidth][TileRows];
-    float scaled_key[kFoldWidth][kStateDim];
-    float suffix[kFoldWidth];
-    float alpha[kFoldWidth];
+    float delta[Width][TileRows];
+    float scaled_key[Width][kStateDim];
+    float suffix[Width];
+    float alpha[Width];
     float total_decay;
     bool fallback;
 };
@@ -119,8 +126,8 @@ __device__ __forceinline__ float4 apply_transition(float4 state, float alpha, fl
 // Form suffix products of the represented decays. A represented zero still resets
 // state directly. If a product leaves the normal FP32 range, retain the unscaled
 // keys and apply the individual transitions instead.
-template <int TileRows, class Access>
-__device__ __forceinline__ void stage_decays(FoldWindow<TileRows>& sm, const Access& access,
+template <int TileRows, int Width, class Access>
+__device__ __forceinline__ void stage_decays(FoldWindow<TileRows, Width>& sm, const Access& access,
                                              std::int64_t column, int head, int lane, int commit) {
     const float alpha = lane < commit ? access.alpha(column + lane, head) : 1.f;
     if (lane < commit) sm.alpha[lane] = alpha;
@@ -142,7 +149,8 @@ __device__ __forceinline__ void stage_decays(FoldWindow<TileRows>& sm, const Acc
 template <class Launcher, class Geometry, class Rows, class StateT>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states, const Rows& rows,
-                              int active_rows, int record_begin, cudaStream_t stream) {
+                              int active_rows, int record_begin, cudaStream_t stream,
+                              GdnReplayFoldScope scope) {
     const auto [key, delta, alpha] = ninfer::detail::GdnReplayRecordAccess::planes(records);
     const FoldAccess<Geometry, Rows, StateT> access{
         static_cast<const __nv_bfloat16*>(key.data),
@@ -157,6 +165,7 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         records.spec.width,
         rows,
         record_begin,
+        scope,
     };
     Launcher::launch(access, active_rows, stream);
     CUDA_CHECK(cudaGetLastError());
@@ -165,23 +174,24 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
 template <class Launcher, class Rows>
 void dispatch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                           const Rows& rows, int active_rows, int record_begin,
-                          cudaStream_t stream) {
+                          cudaStream_t stream,
+                          GdnReplayFoldScope scope = GdnReplayFoldScope::All) {
     const auto dispatch = [&]<class StateT>() {
         switch (select_fold_geometry(records.spec)) {
         case FoldGeometryId::Layers48Heads48:
             return launch_replay_fold_fixed<Launcher, FoldGeometry<48, 16, 48, 10240>, Rows,
                                             StateT>(records, states, rows, active_rows,
-                                                    record_begin, stream);
+                                                    record_begin, stream, scope);
         case FoldGeometryId::Layers30Heads32:
             return launch_replay_fold_fixed<Launcher, FoldGeometry<30, 16, 32, 8192>, Rows, StateT>(
-                records, states, rows, active_rows, record_begin, stream);
+                records, states, rows, active_rows, record_begin, stream, scope);
         case FoldGeometryId::Layers36Heads48:
             return launch_replay_fold_fixed<Launcher, FoldGeometry<36, 16, 48, 10240>, Rows,
                                             StateT>(records, states, rows, active_rows,
-                                                    record_begin, stream);
+                                                    record_begin, stream, scope);
         case FoldGeometryId::Layers36Heads24:
             return launch_replay_fold_fixed<Launcher, FoldGeometry<36, 8, 24, 5120>, Rows, StateT>(
-                records, states, rows, active_rows, record_begin, stream);
+                records, states, rows, active_rows, record_begin, stream, scope);
         }
     };
     if (states.recurrent.field.tensor.dtype == DType::BF16)
