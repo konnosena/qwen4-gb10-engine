@@ -53,7 +53,27 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                t.head_stride_bytes() % 16 == 0 && t.plane.tensor.region.alignment % 16 == 0;
     };
     const HeadCounts heads{int(query.ne[1]), cache.num_kv_heads};
-    const bool vector_cache  = aligned(cache.k_pages) && aligned(cache.v_pages);
+    bool vector_cache = aligned(cache.k_pages) && aligned(cache.v_pages);
+    auto storage      = cache.storage;
+    if (plan.shadow) {
+        // One request's visible 4-bit cache becomes an FP8 copy; every kernel of the FP8 plan
+        // then reads that copy through a contiguous record table.
+        if (token_to_seq || !scratch.shadow.data)
+            throw std::logic_error("qsa_sparse_gqa: FP8 shadow without its segment workspace");
+        const auto layout =
+            SparseGqaShadowLayout::make(cache.num_kv_heads, context_bucket_tokens(bucket));
+        auto* shadow = static_cast<std::uint8_t*>(scratch.shadow.data);
+        launch_sparse_gqa_shadow(cache.storage, a, layout, shadow, execution.stream());
+        const std::int64_t head = 64 * 256, scale_head = 64 * 2;
+        a.key          = {shadow + layout.key, 256, head};
+        a.value        = {shadow + layout.value, 256, head};
+        a.key_scale    = {shadow + layout.key_scale, 2, scale_head};
+        a.value_scale  = {shadow + layout.value_scale, 2, scale_head};
+        a.tables       = reinterpret_cast<const std::int64_t*>(shadow + layout.table);
+        a.table_stride = 0;
+        storage        = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+        vector_cache   = true;
+    }
     const int slab           = sparse_gqa_slab(plan);
     const std::int64_t count = token_to_seq ? window_queries : std::int64_t(a.tokens) * a.batch;
     for (std::int64_t offset = 0; offset < count; offset += slab) {
@@ -61,10 +81,10 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
         const int width = int(std::min<std::int64_t>(slab, count - offset));
         if (token_to_seq)
             launch_sparse_gqa_instance(RaggedSparseGqaArguments{a, i32(*token_to_seq), width},
-                                       cache.storage, heads, bucket, plan, width, vector_cache,
+                                       storage, heads, bucket, plan, width, vector_cache,
                                        execution);
         else
-            launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width, vector_cache,
+            launch_sparse_gqa_instance(a, storage, heads, bucket, plan, width, vector_cache,
                                        execution);
     }
     if (plan.prefix_graph_slots && !token_to_seq) {

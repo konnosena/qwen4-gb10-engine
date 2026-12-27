@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/compact_schedule.h"
 #include "core/paged_kv_cache.h"
@@ -5,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <stdexcept>
 
 namespace ninfer::ops::detail::qsa {
 namespace {
@@ -587,6 +589,16 @@ SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape,
     throw std::logic_error("qsa_sparse_gqa: invalid RTX 5090 kernel plan");
 }
 } // namespace
+
+SparseGqaPlan select_sparse_gqa_segment_plan(KvCacheStorage storage, int tokens, int batch,
+                                             HeadCounts heads, ContextBucket bucket, int sms) {
+    return select_sparse_gqa_plan(storage, tokens, batch, heads, bucket, sms);
+}
+
+void launch_sparse_gqa_shadow(KvCacheStorage, const SparseGqaArguments&,
+                              const SparseGqaShadowLayout&, std::uint8_t*, cudaStream_t) {
+    throw std::logic_error("qsa_sparse_gqa: the FP8 shadow is a GB10 path");
+}
 
 SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
                                              ContextBucket bucket, SparseGqaPlan plan,

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/softmax_attention/qsa/sparse_gqa/dgx_spark/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
 #include "ops/common/host/launch.h"
@@ -59,7 +60,9 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     a.splits          = selected.splits;
     if constexpr (Geometry::counts == EightHeadGeometry::counts &&
                   (Storage == KvCacheStorage::BFloat16 ||
-                   Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0)) {
+                   Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+                   Storage == KvCacheStorage::Nvfp4Group16 ||
+                   Storage == KvCacheStorage::Fp8KeyNvfp4Value)) {
         if (plan.instance == SparseGqaInstance::BlockUnion) {
             launch_block_union<Storage, Vector>(a, queries, execution);
             return;

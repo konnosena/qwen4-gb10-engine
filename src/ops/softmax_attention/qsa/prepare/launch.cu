@@ -167,7 +167,10 @@ void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t str
     };
     if constexpr (QueryHeads == 16 && BoundedPhase && VectorWeights) {
         if (plan.warps == 8) {
-            if constexpr (Ragged && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+            if constexpr (Ragged && (Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+                                     (NINFER_TARGET_SPARK &&
+                                      (Storage == KvCacheStorage::Nvfp4Group16 ||
+                                       Storage == KvCacheStorage::Fp8KeyNvfp4Value)))) {
                 if (plan.defer_query && plan.single_segment) {
                     launch.template operator()<true, 8, true>();
                     return;

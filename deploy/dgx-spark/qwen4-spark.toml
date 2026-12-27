@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Qwen4 GB10 contributors
-# Qwen4-35B-A3B on one DGX Spark (GB10): up to 32 concurrent requests, per-request context up to 256K.
+# Qwen4-35B-A3B on one DGX Spark (GB10), NVFP4 KV cache: up to 64 concurrent requests, per-request context up to 256K.
 # This is the only file to edit. Mount an edited copy over /etc/qwen4/qwen4-spark.toml (run.sh: CONFIG=...).
 
 [model]
@@ -9,8 +9,8 @@ vision = true
 
 [engine]
 max_context = 262144 # per-request limit; shared KV capacity is planned from the remaining memory
-max_concurrency = 32
-kv_dtype = "fp8"
+max_concurrency = 64
+kv_dtype = "nvfp4" # keys and values in NVFP4; "k8v4" (FP8 keys) and "fp8" hold fewer tokens (README)
 linear_state_dtype = "bf16" # GatedDeltaNet recurrent state; faster decode, NLL within noise of fp32
 ple_placement = "auto"
 context_capacity = "auto"

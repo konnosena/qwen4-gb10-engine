@@ -1,6 +1,6 @@
 # Server image for DGX Spark
 
-Container image that serves Qwen4-35B-A3B on one DGX Spark (GB10, `sm_121a`): up to 32 concurrent
+Container image that serves Qwen4-35B-A3B on one DGX Spark (GB10, `sm_121a`): up to 64 concurrent
 requests and up to 256K tokens of context per request. It does not run on other GPUs.
 
 Model preparation (base artifact, drafter patch) is described in the
@@ -65,8 +65,9 @@ zstd -dc qwen4-spark-local.tar.zst | docker load
 |---|---|---|
 | `server.host` / `port` | `127.0.0.1` / `8101` | Use `0.0.0.0` to accept LAN clients |
 | `server.api_key` | unset | When set, Bearer authentication is required |
-| `engine.max_concurrency` | 32 | Requests processed at the same time |
+| `engine.max_concurrency` | 64 | Requests processed at the same time |
 | `engine.max_context` | 262144 | Context limit of one request |
+| `engine.kv_dtype` | `nvfp4` | KV cache format. `k8v4` (FP8 keys, NVFP4 values, about 7.0M tokens) and `fp8` (the previous default, about 5.8M tokens) are also available; example configurations `qwen4-spark-k8v4.toml` (48 concurrent requests) and `qwen4-spark-fp8.toml` (32), passed with `CONFIG=` |
 | `engine.memory_headroom` | 10GiB | Memory kept free for the OS and other processes |
 | `engine.prefill_chunk` | 32768 | Prefill tokens per step while no request is decoding |
 | `engine.prefill_chunk_during_decode` | 8192 | Per-step prefill cap while any request decodes |

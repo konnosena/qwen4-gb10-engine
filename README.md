@@ -6,7 +6,8 @@ Other GPUs, other models and multi-node setups are out of scope for this reposit
 
 [日本語の要約](#日本語の要約)
 
-- OpenAI-compatible HTTP API, up to 32 concurrent requests, up to 262,144 tokens of context per request.
+- OpenAI-compatible HTTP API, up to 64 concurrent requests, up to 262,144 tokens of context per request.
+- 4-bit KV cache: keys and values in NVFP4 (the default) or FP8 keys with NVFP4 values, besides FP8.
 - Prefill: NVFP4 W4A4 dense input projections (the 4-bit weights are built from the FP8 weights on the
   GPU at startup), a fused single-sequence GatedDeltaNet prefill kernel, a packed gated-residual chain,
   FP8 sparse attention with pooled indexer selection, L2-sized GEMM slices and multistage MoE tiles.
@@ -106,20 +107,20 @@ edit it and start with `CONFIG=/path/to/qwen4-spark.toml`. See
 
 | Key | Value | Notes |
 |---|---|---|
-| `engine.max_concurrency` | 32 | Requests processed at the same time |
+| `engine.max_concurrency` | 64 | Requests processed at the same time |
 | `engine.max_context` | 262144 | Per-request context limit; KV capacity is planned from the remaining memory |
 | `engine.prefill_chunk` | 32768 | Prefill tokens per step while no request is decoding |
 | `engine.prefill_chunk_during_decode` | 8192 | Per-step prefill cap while any request decodes |
 | `engine.linear_state_dtype` | `bf16` | GatedDeltaNet recurrent state |
-| `engine.kv_dtype` | `fp8` | KV cache |
+| `engine.kv_dtype` | `nvfp4` | KV cache: keys and values in NVFP4. `k8v4` (FP8 keys, NVFP4 values) and `fp8` hold fewer tokens; see [KV cache formats](#kv-cache-formats) |
 | `speculative.backend` / `draft_tokens` | `dflash2` / 3 | Draft length adapts per request |
 | `generation.sampling.presence_penalty` | 0.0 | Used when a request omits it (see [Language consistency](#language-consistency)) |
 | `server.host` / `port` | `127.0.0.1` / 8101 | Use `0.0.0.0` to accept LAN clients |
 | `server.api_key` | unset | When set, Bearer authentication is required |
 
-With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.77 million tokens:
-22 full 262,144-token contexts, or about 180K tokens per request with 32
-concurrent requests.
+With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 9.23 million tokens:
+35 full 262,144-token contexts, or about 144K tokens per request with
+64 concurrent requests.
 
 ## Language consistency
 
@@ -156,20 +157,41 @@ Prefill, one request, cold cache, prefill chunk 32768:
 
 | Prompt (actual tokens) | Baseline tok/s | This engine tok/s | Speedup | TTFT |
 |---|---:|---:|---:|---:|
-| 8K (9,166) | 8,274 | 17,798 | 2.15x | 0.515 s |
-| 32K (31,113) | 8,253 | 19,843 | 2.40x | 1.568 s |
-| 128K (123,164) | 7,706 | 19,675 | 2.55x | 6.260 s |
+| 8K (9,167) | 8,274 | 18,101 | 2.19x | 0.506 s |
+| 32K (31,110) | 8,253 | 20,153 | 2.44x | 1.544 s |
+| 128K (123,162) | 7,706 | 19,758 | 2.56x | 6.234 s |
 
 Decode, total throughput in steady state, Japanese prompts, temperature 1, 1,024 generated tokens per
 request:
 
-| Concurrent requests | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---:|---:|---:|---:|---:|---:|
-| Baseline tok/s | 91.2 | 136.6 | 201.6 | 286.5 | 390.0 | 543.5 |
-| This engine tok/s | 127.9 | 167.6 | 243.8 | 345.0 | 464.0 | 708.4 |
-| Speedup | 1.40x | 1.23x | 1.21x | 1.20x | 1.19x | 1.30x |
+| Concurrent requests | 1 | 8 | 32 | 48 | 64 |
+|---|---:|---:|---:|---:|---:|
+| Baseline tok/s | 91.2 | 286.5 | 543.5 | – | – |
+| This engine tok/s | 130.7 | 360.7 | 733.4 | 962.6 | 1124.6 |
+| Speedup | 1.43x | 1.26x | 1.35x | – | – |
 
-Copy-based drafts, one request, temperature 1:
+The baseline was measured up to 32 concurrent requests.
+
+### KV cache formats
+
+Same build and configuration, only `engine.kv_dtype` and `engine.max_concurrency` changed. The FP8
+speeds were measured on the previous release.
+
+| `kv_dtype` (concurrency) | KV capacity (tokens) | Prefill 32K TTFT | Decode 1 / 8 / 32 tok/s | NLL against fp8 |
+|---|---:|---:|---:|---:|
+| `nvfp4` (64, default) | 9,231,213 | 1.544 s | 130.7 / 360.7 / 733.4 | +0.29% |
+| `k8v4` (48) | 7,049,801 | 1.570 s | 123.7 / 359.2 / 715.8 | +0.39% |
+| `fp8` (32) | 5,767,168 | 1.568 s | 122.8 / 345.5 / 721.5 | reference |
+
+The NVFP4 cache holds 60% more tokens than FP8 at a slightly higher NLL. Example configurations:
+`deploy/dgx-spark/qwen4-spark-k8v4.toml` (48 concurrent requests) and
+`deploy/dgx-spark/qwen4-spark-fp8.toml` (32, the previous default); start with
+`CONFIG=deploy/dgx-spark/qwen4-spark-fp8.toml`, for example.
+
+### Copy-based drafts
+
+One request, temperature 1, measured before the language-consistency correction and the NVFP4 KV
+cache:
 
 | Task | Without copying tok/s | With copying tok/s |
 |---|---:|---:|
@@ -179,16 +201,21 @@ Copy-based drafts, one request, temperature 1:
 Japanese prose runs at the same speed. Copied drafts are verified with the same speculative sampling,
 so the output distribution does not change.
 
-The tables above were measured without the language-consistency correction; with it (the default),
-decode is 1 to 2% slower and prefill is unchanged.
-
 ## Quality
 
-Without the language-consistency correction, the NLL on Japanese and English text differs from the
-baseline configuration by −0.16% (mean of two runs). The lower-precision paths (NVFP4 prefill
-projections, BF16 recurrent state, pooled sparse-attention selection) are included in this measurement.
-With the correction (the default), the NLL is 1.8% lower on Japanese and 0.3% higher
-on English than the baseline configuration. A 69K-token needle test passes.
+Perplexity NLL against the baseline configuration, with the language-consistency correction on (the
+default; the lower Japanese NLL comes from it):
+
+| `kv_dtype` | Japanese | English | Weighted |
+|---|---:|---:|---:|
+| `nvfp4` (default) | −1.59% | +0.84% | −0.89% |
+| `k8v4` | −1.51% | +0.98% | −0.80% |
+| `fp8` | −1.84% | +0.48% | −1.18% |
+
+On the same build, the NVFP4 KV cache raises the NLL by 0.29% against FP8 (`k8v4`: by
+0.39%). The lower-precision paths (NVFP4 prefill projections, BF16 recurrent state, pooled
+sparse-attention selection) are included in these measurements. Needle tests at 69K and 130K tokens
+pass with the `nvfp4` and `k8v4` caches.
 
 The drafter and the copy-based drafts only propose tokens. Every proposal is verified by the target
 model with distribution-preserving speculative sampling, so they change speed, not the output
@@ -205,7 +232,8 @@ The model weights are licensed separately (see [Models](#models)).
 DGX Spark (GB10、`sm_121a`) 1 台で Qwen4-35B-A3B を動かすための推論エンジンです。
 このモデルとこの機材に絞って、カーネルと既定値を調整しています。
 
-- OpenAI 互換の HTTP API。最大 32 同時リクエスト、1 リクエストの文脈長は最大 262,144 トークンです。
+- OpenAI 互換の HTTP API。最大 64 同時リクエスト、1 リクエストの文脈長は最大 262,144 トークンです。
+- KV キャッシュは既定で NVFP4（K と V を 4 bit）です。FP8 より約 6 割多くのトークンを保持できます。
 - 投機デコードには DFlash2 の drafter を使います。日本語向けに追加学習し、提案語彙を 64K に絞った
   drafter を Hugging Face の `konnosena/qwen4-35b-a3b-ja-dflash2-drafter` で公開しています。
   提案は本体のモデルが分布を保つ方式で検証するので、drafter によって出力の分布は変わりません。

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/softmax_attention/qsa/sparse_gqa/dgx_spark/plan.h"
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/split_d.cuh"
@@ -29,6 +30,8 @@ void launch_split_d(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, int q
     INSTANCE(Storage, false, false)
 STORAGE(BFloat16);
 STORAGE(Fp8E4m3fnGroup128Ue8m0);
+STORAGE(Nvfp4Group16);
+STORAGE(Fp8KeyNvfp4Value);
 #undef STORAGE
 #undef INSTANCE
 

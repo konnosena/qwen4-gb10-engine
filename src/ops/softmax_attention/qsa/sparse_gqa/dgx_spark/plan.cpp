@@ -5,10 +5,14 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
+bool four_bit(KvCacheStorage storage) {
+    return storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value;
+}
+
 bool use_split_d(KvCacheStorage storage, HeadCounts heads) {
     return heads == EightHeadGeometry::counts &&
            (storage == KvCacheStorage::BFloat16 ||
-            storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+            storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 || four_bit(storage));
 }
 
 int partition_head_groups(KvCacheStorage storage, int kv_heads, std::int64_t queries) {
@@ -122,6 +126,19 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
     // An unsplit MMA writes output directly and leaves the merge node idle.
     plan.merge_node = true;
     return plan;
+}
+
+SparseGqaPlan select_sparse_gqa_segment_plan(KvCacheStorage storage, int tokens, int batch,
+                                             HeadCounts heads, ContextBucket bucket, int sms) {
+    // Prefill-shaped 4-bit calls run the FP8 block-union path (v2 tile, block-scaled QK MMA) on an
+    // FP8 copy of the request's visible cache. Writing that copy reads each 4-bit row once.
+    if (batch == 1 && tokens >= 512 && four_bit(storage) && use_split_d(storage, heads)) {
+        auto plan   = select_sparse_gqa_plan(KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, tokens, 1,
+                                             heads, bucket, sms);
+        plan.shadow = plan.instance == SparseGqaInstance::BlockUnion && !plan.partial;
+        if (plan.shadow) return plan;
+    }
+    return select_sparse_gqa_plan(storage, tokens, batch, heads, bucket, sms);
 }
 
 int sparse_gqa_long_direct_tokens(ContextBucket bucket) {

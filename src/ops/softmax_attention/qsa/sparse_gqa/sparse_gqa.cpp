@@ -27,11 +27,13 @@ void validate_profile(KvCacheStorage storage, int query_heads, int kv_heads, int
 }
 
 struct WorkspaceLayout {
-    TensorRegion numerator, maximum, sum, union_tiles;
+    TensorRegion numerator, maximum, sum, union_tiles, shadow;
     std::size_t bytes = 0;
 };
 
-WorkspaceLayout workspace_layout(int tokens, int batch, int query_heads, SparseGqaPlan plan) {
+WorkspaceLayout workspace_layout(int tokens, int batch, HeadCounts heads, SparseGqaPlan plan,
+                                 ContextBucket bucket) {
+    const int query_heads = heads.query;
     LayoutBuilder builder;
     WorkspaceLayout layout{};
     if (plan.partial) {
@@ -49,6 +51,10 @@ WorkspaceLayout workspace_layout(int tokens, int batch, int query_heads, SparseG
                                                            : sparse_gqa_union_groups(n);
         layout.union_tiles = builder.add_tensor(
             DType::U8, {int(sizeof(SparseGqaUnionTile)), groups}, 256, "QSA block union");
+    }
+    if (plan.shadow) {
+        const auto shadow = SparseGqaShadowLayout::make(heads.kv, context_bucket_tokens(bucket));
+        layout.shadow     = builder.add_tensor(DType::U8, {int(shadow.bytes)}, 256, "QSA FP8 shadow");
     }
     layout.bytes = builder.finish(1);
     return layout;
@@ -72,19 +78,19 @@ PackedWindow packed_window(KvCacheStorage storage, int query_heads, int kv_heads
     if (!width) return {};
     const auto plan = select_sparse_gqa_packed_window_plan(storage, width, total_tokens, segments,
                                                            {query_heads, kv_heads}, bucket, sms);
-    return {plan, workspace_layout(width, 1, query_heads, plan)};
+    return {plan, workspace_layout(width, 1, {query_heads, kv_heads}, plan, bucket)};
 }
 
 PackedWindow direct_segment(KvCacheStorage storage, HeadCounts heads, ContextBucket bucket, int n,
                             int sms) {
-    auto plan = select_sparse_gqa_plan(storage, n, 1, heads, bucket, sms);
+    auto plan = select_sparse_gqa_segment_plan(storage, n, 1, heads, bucket, sms);
     if (plan.instance != SparseGqaInstance::BlockUnion) {
         plan.splits         = 1;
         plan.natural_splits = 0;
         plan.partial        = false;
     }
     plan.merge_node = plan.partial;
-    return {plan, workspace_layout(n, 1, heads.query, plan)};
+    return {plan, workspace_layout(n, 1, heads, plan, bucket)};
 }
 
 SparseGqaWorkspace bind_workspace(MemorySpan storage, const WorkspaceLayout& layout) {
@@ -93,7 +99,7 @@ SparseGqaWorkspace bind_workspace(MemorySpan storage, const WorkspaceLayout& lay
         return field.region.bytes ? field.bind(storage) : Tensor{};
     };
     return {bind(layout.numerator), bind(layout.maximum), bind(layout.sum),
-            bind(layout.union_tiles)};
+            bind(layout.union_tiles), bind(layout.shadow)};
 }
 } // namespace
 
@@ -112,12 +118,13 @@ std::size_t qsa_sparse_gqa_workspace_capacity_bytes(KvCacheStorage storage, int 
     const auto end = std::min<std::int64_t>(hi, std::max<std::int64_t>(partial_end, verify_end));
     buckets.for_each([&](ContextBucket bucket) {
         const auto last =
-            select_sparse_gqa_plan(storage, hi, batch, {query_heads, kv_heads}, bucket, sms);
-        maximum = std::max(maximum, workspace_layout(hi, batch, query_heads, last).bytes);
+            select_sparse_gqa_segment_plan(storage, hi, batch, heads, bucket, sms);
+        maximum = std::max(maximum, workspace_layout(hi, batch, heads, last, bucket).bytes);
         for (std::int64_t t = lo; t <= end; ++t) {
-            const auto plan = select_sparse_gqa_plan(storage, int(t), batch,
-                                                     {query_heads, kv_heads}, bucket, sms);
-            maximum = std::max(maximum, workspace_layout(int(t), batch, query_heads, plan).bytes);
+            const auto plan =
+                select_sparse_gqa_segment_plan(storage, int(t), batch, heads, bucket, sms);
+            maximum =
+                std::max(maximum, workspace_layout(int(t), batch, heads, plan, bucket).bytes);
         }
     });
     return maximum;
@@ -127,13 +134,15 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
                                             ContextBucket bucket, int batch, int tokens, int sms) {
     ContextBucketRange{bucket}.validate(ContextBucket::M1, "qsa_sparse_gqa");
     validate_profile(storage, query_heads, kv_heads, batch, tokens, tokens, sms);
-    const auto plan =
-        select_sparse_gqa_plan(storage, tokens, batch, {query_heads, kv_heads}, bucket, sms);
-    const auto layout = workspace_layout(tokens, batch, query_heads, plan);
+    const auto plan = select_sparse_gqa_segment_plan(storage, tokens, batch,
+                                                     {query_heads, kv_heads}, bucket, sms);
+    const auto layout = workspace_layout(tokens, batch, {query_heads, kv_heads}, plan, bucket);
     const auto flags =
         std::uint64_t(plan.instance) | (std::uint64_t(plan.partial) << 8) |
         (std::uint64_t(plan.direct_single) << 9) | (std::uint64_t(plan.delay_softmax) << 10) |
-        (std::uint64_t(plan.merge_node) << 11) | (std::uint64_t(plan.reuse_buffer) << 12);
+        (std::uint64_t(plan.merge_node) << 11) | (std::uint64_t(plan.reuse_buffer) << 12) |
+        (std::uint64_t(plan.shadow) << 13);
+    const auto launched = plan.shadow ? KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 : storage;
     std::array<std::uint64_t, 22> words{std::uint64_t(storage),
                                         std::uint64_t(query_heads),
                                         std::uint64_t(kv_heads),
@@ -155,9 +164,9 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
     std::size_t at             = 18;
     const auto append_launches = [&](int width) {
         for (const bool vector_cache : {false, true}) {
-            words[at++] =
-                sparse_gqa_launch_signature(storage, {query_heads, kv_heads}, bucket, plan,
-                                            {tokens, batch, width, sms, vector_cache});
+            words[at++] = sparse_gqa_launch_signature(
+                launched, {query_heads, kv_heads}, bucket, plan,
+                {tokens, batch, width, sms, vector_cache || plan.shadow});
         }
     };
     const auto queries = std::int64_t(tokens) * batch;
@@ -237,8 +246,8 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     for (const auto* input : inputs)
         if (input && input->data) v.require(!v.overlap(out, *input), "output/input overlap");
     const auto check_scratch = [&](const SparseGqaWorkspace& scratch) {
-        for (const auto* work :
-             {&scratch.numerator, &scratch.maximum, &scratch.sum, &scratch.union_tiles}) {
+        for (const auto* work : {&scratch.numerator, &scratch.maximum, &scratch.sum,
+                                 &scratch.union_tiles, &scratch.shadow}) {
             if (!work->data) continue;
             v.require(!v.overlap(*work, out), "workspace/output overlap");
             for (const auto* input : inputs)
@@ -248,9 +257,9 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     };
     auto scope = workspace.scope();
     if (!ragged || ragged->num_seqs() == 1) {
-        const auto plan    = select_sparse_gqa_plan(cache.storage, tokens, rows,
-                                                    {query_heads, kv_heads}, bucket, sms);
-        const auto layout  = workspace_layout(tokens, rows, query_heads, plan);
+        const auto plan    = select_sparse_gqa_segment_plan(cache.storage, tokens, rows,
+                                                            {query_heads, kv_heads}, bucket, sms);
+        const auto layout  = workspace_layout(tokens, rows, {query_heads, kv_heads}, plan, bucket);
         const auto storage = layout.bytes ? workspace.alloc_bytes(layout.bytes, 256) : MemorySpan{};
         const auto scratch = bind_workspace(storage, layout);
         check_scratch(scratch);
@@ -296,7 +305,7 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
                     n,
                     -1,
                     n,
-                    {shared, workspace_layout(n, 1, query_heads, shared)},
+                    {shared, workspace_layout(n, 1, {query_heads, kv_heads}, shared, bucket)},
                     {}});
             return;
         }
@@ -497,8 +506,12 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& gate,
 bool qsa_defers_query(KvCacheStorage storage, int query_heads, int kv_heads,
                       const RaggedSequenceView& ragged, const QsaPrepareParameters& parameters) {
     // The packed prepare's eight-warp query schedule and the attention's block-union pass (every
-    // kernel of which loads the query through sparse_gqa_prepare_query) both apply.
-    return NINFER_TARGET_SPARK && storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+    // kernel of which loads the query through sparse_gqa_prepare_query) both apply. 4-bit caches
+    // reach the same FP8 block-union pass through their FP8 shadow.
+    const bool storage_defers = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+                                storage == KvCacheStorage::Nvfp4Group16 ||
+                                storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    return NINFER_TARGET_SPARK && storage_defers &&
            query_heads == 16 && kv_heads == 2 && ragged.num_seqs() == 1 &&
            ragged.total_tokens() >= 512 && parameters.kv.rope_theta >= 1 &&
            common::operand::aligned(parameters.query_norm.data, 16) &&

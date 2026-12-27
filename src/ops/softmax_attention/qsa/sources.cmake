@@ -1,3 +1,4 @@
+# Modified in 2026 by Qwen4 GB10 contributors.
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/tail_extract.cu"
   "${CMAKE_CURRENT_LIST_DIR}/prepare/prepare.cpp"
@@ -19,7 +20,8 @@ if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/dgx_spark/launch.cu"
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/grouped.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/split_d.cu")
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/split_d.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/dgx_spark/shadow.cu")
 elseif(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/indexer/rtx5090/launch.cu")

@@ -1077,10 +1077,10 @@ void launch_block_union(SparseGqaKernelArguments<EightHeadGeometry, Ragged> a, i
     INSTANTIATE(S, false, false)
 CODEC(BFloat16);
 CODEC(Fp8E4m3fnGroup128Ue8m0);
-#if !NINFER_TARGET_SPARK
-CODEC(Int8Group64);
 CODEC(Nvfp4Group16);
 CODEC(Fp8KeyNvfp4Value);
+#if !NINFER_TARGET_SPARK
+CODEC(Int8Group64);
 #endif
 #undef CODEC
 #undef INSTANTIATE
