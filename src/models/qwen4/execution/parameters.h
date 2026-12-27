@@ -30,6 +30,9 @@ struct GdnParameters {
     LinearParameters output;
     // NVFP4 panels of `input` (dense_nvfp4.h): W4A4 for long prefill chunks, W4A16 for decode.
     std::optional<ops::detail::dense_nvfp4::PanelWeight> prefill_input;
+    // The same panels followed by one panel of the control rows (a, b, then zero rows), so the
+    // long-prefill W4A4 GEMM also projects the control from the shared activation planes.
+    std::optional<ops::detail::dense_nvfp4::PanelWeight> prefill_input_control;
 };
 
 struct SplitQsaProjection {
@@ -42,6 +45,8 @@ struct QsaParameters {
     LinearParameters output;
     // NVFP4 panels of the fused `input` (dense_nvfp4.h), as for GdnParameters.
     std::optional<ops::detail::dense_nvfp4::PanelWeight> prefill_input;
+    // NVFP4 panels of `output`: W4A4 for long prefill chunks only.
+    std::optional<ops::detail::dense_nvfp4::PanelWeight> prefill_output;
 };
 
 struct QsaHistoryParameters {

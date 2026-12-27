@@ -89,11 +89,14 @@ __device__ void update_tail(const PrepareArguments& a, int b, int lane, int base
     }
 }
 
-template <int QueryHeads, int KvHeads, int Warps>
+// DeferQuery: the query head tasks are skipped (the attention prepares the raw query), so the
+// task numbering starts at the first index-query head.
+template <int QueryHeads, int KvHeads, int Warps, bool DeferQuery = false>
 struct PrepareGeometry {
-    static constexpr int key_task = QueryHeads ? QueryHeads + 4 : 0;
-    static constexpr int raw_task = key_task + KvHeads;
-    static constexpr int groups   = (raw_task + Warps) / Warps;
+    static constexpr int key_task   = QueryHeads ? QueryHeads + 4 : 0;
+    static constexpr int raw_task   = key_task + KvHeads;
+    static constexpr int first_task = DeferQuery ? QueryHeads : 0;
+    static constexpr int groups     = (raw_task - first_task + Warps) / Warps;
 };
 
 // Each warp owns one head/role; CTAs share the token's rotary coefficients.
@@ -198,20 +201,22 @@ __device__ __forceinline__ void prepare_ragged_pool(const RaggedPrepareArguments
 }
 
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int QueryHeads, int KvHeads, bool VectorKv, bool SingleSegment, int Warps = 4>
+          int QueryHeads, int KvHeads, bool VectorKv, bool SingleSegment, int Warps = 4,
+          bool DeferQuery = false>
 __global__
 __launch_bounds__(Warps *
                   32) void prepare_ragged_kernel(const __grid_constant__ RaggedPrepareArguments a) {
-    using Geometry  = PrepareGeometry<QueryHeads, KvHeads, Warps>;
+    using Geometry  = PrepareGeometry<QueryHeads, KvHeads, Warps, DeferQuery>;
     const int t     = a.token_begin + (TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x);
     const int lane  = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;
-    const int task  = group * Warps + threadIdx.x / 32;
+    const int first = Geometry::first_task + group * Warps;
+    const int task  = first + threadIdx.x / 32;
     const auto m    = std::int64_t(t);
     __shared__ float2 coefficients[32];
     // A raw-only group needs the pooled block's first coordinate, computed by
     // prepare_pool itself; it never consumes the current token's coefficients.
-    const bool current_coefficients = group * Warps < Geometry::raw_task;
+    const bool current_coefficients = first < Geometry::raw_task;
     if (current_coefficients && threadIdx.x < 32)
         coefficients[lane] =
             prepare_sincos<BoundedPhase>(a.frequency[lane], coordinate<true>(a, t, 0, lane % 3));

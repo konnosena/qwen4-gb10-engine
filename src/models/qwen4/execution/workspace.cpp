@@ -1,4 +1,6 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/execution/workspace.h"
+#include "models/qwen4/execution_shape.h"
 #include "models/qwen4/execution/ffn.h"
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
@@ -192,8 +194,11 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     for (std::uint32_t b = 1; b <= o.max_concurrency; ++b) {
         out.ordinary = std::max(out.ordinary, body(p, o, 1, 1, b, false, false, sm_count, offload));
         if (p.mtp || p.draft)
-            out.verify = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
-                                                   false, false, sm_count, offload));
+            out.verify = std::max(
+                out.verify,
+                body(p, o, 2,
+                     verify_draft_capacity(o.speculative.backend, o.speculative.draft_tokens) + 1,
+                     b, false, false, sm_count, offload));
         if (p.mtp) {
             out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));
@@ -217,7 +222,9 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     const auto head_columns =
         o.purpose == EnginePurpose::CausalScoring
             ? std::min(chunk, 1024U)
-            : dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
+            : dimension(std::uint64_t(o.max_concurrency) *
+                        (verify_draft_capacity(o.speculative.backend, o.speculative.draft_tokens) +
+                         1));
     out.finish = linear(p.text.head, 1, head_columns);
     if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
     if (o.purpose == EnginePurpose::Generation) {

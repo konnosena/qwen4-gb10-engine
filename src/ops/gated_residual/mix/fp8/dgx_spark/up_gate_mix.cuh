@@ -26,7 +26,7 @@ struct UpGateArgs {
     const float* z_scales;            // [tokens][4]
     const std::uint8_t* weight;       // E4M3 [8192][256]
     const __nv_bfloat16* row_scales;  // [8192]
-    __nv_bfloat16* x;                 // [tokens][2048]
+    __nv_bfloat16* x;                 // [tokens][2048]; null: only the planes are written
     int tokens;
     // Optional NVFP4 planes of x for the whole call; row0 is this slab's first call row.
     std::uint8_t* plane_codes;
@@ -66,53 +66,67 @@ __device__ __forceinline__ int up_z_offset(int token, int stream) {
 }
 
 // NVFP4 activation rule of nvfp4_activation.h for 16 BF16 words.
-// Four lanes share one 16-value NVFP4 group, lane j holding values 4j..4j+3. The scale byte is
-// the candidate among E4M3(amax/6)+{0,-1,+1} and E4M3(amax/4)+{0,-1,+1} (bytes 1..126, in that
-// order) with the smallest squared error; a later candidate wins only when strictly smaller.
-// Every lane of the warp must call it.
-__device__ __forceinline__ void quantize_plane_part(uint2 words, float global, std::uint16_t& codes,
+// Lanes l and l ^ 1 share one 16-value NVFP4 group, lane l holding values 8h..8h+7 with
+// h = l % 2. The scale byte is the candidate among E4M3(amax/6)+{0,-1,+1} and
+// E4M3(amax/4)+{0,-1,+1} (bytes 1..126, in that order) with the smallest squared error, summed
+// as ((values 0-3) + (4-7)) + ((8-11) + (12-15)); a later candidate wins only when strictly
+// smaller. Every lane of the warp must call it.
+__device__ __forceinline__ void quantize_plane_part(uint4 words, float global, std::uint32_t& codes,
                                                     std::uint8_t& scale) {
-    const float v[4]{__uint_as_float(words.x << 16), __uint_as_float(words.x & 0xFFFF0000U),
-                     __uint_as_float(words.y << 16), __uint_as_float(words.y & 0xFFFF0000U)};
-    float maximum = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    maximum       = fmaxf(maximum, __shfl_xor_sync(0xFFFFFFFFU, maximum, 1));
-    maximum       = fmaxf(maximum, __shfl_xor_sync(0xFFFFFFFFU, maximum, 2));
-    const int c6  = __nv_cvt_float_to_fp8(__fdiv_rn(maximum, __fmul_rn(6.F, global)), __NV_SATFINITE, __NV_E4M3);
-    const int c4  = __nv_cvt_float_to_fp8(__fdiv_rn(maximum, __fmul_rn(4.F, global)), __NV_SATFINITE, __NV_E4M3);
+    const std::uint32_t w[4]{words.x, words.y, words.z, words.w};
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[2 * k]     = __uint_as_float(w[k] << 16);
+        v[2 * k + 1] = __uint_as_float(w[k] & 0xFFFF0000U);
+    }
+    float maximum = 0.F;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) maximum = fmaxf(maximum, fabsf(v[k]));
+    maximum      = fmaxf(maximum, __shfl_xor_sync(0xFFFFFFFFU, maximum, 1));
+    const int c6 = __nv_cvt_float_to_fp8(__fdiv_rn(maximum, __fmul_rn(6.F, global)), __NV_SATFINITE, __NV_E4M3);
+    const int c4 = __nv_cvt_float_to_fp8(__fdiv_rn(maximum, __fmul_rn(4.F, global)), __NV_SATFINITE, __NV_E4M3);
     const int candidates[6]{c6, c6 - 1, c6 + 1, c4, c4 - 1, c4 + 1};
-    float best_error = 0.F;
-    int best         = 0;
+    float best_error         = 0.F;
+    int best                 = 0;
     std::uint32_t best_codes = 0;
 #pragma unroll
     for (int k = 0; k < 6; ++k) {
-        const int c       = candidates[k];
-        const bool valid  = c >= 1 && c <= 126;
-        const float step  = __fmul_rn(common::decode_e4m3(std::uint8_t(valid ? c : 1)), global);
-        const float r     = __frcp_rn(step);
+        const int c      = candidates[k];
+        const bool valid = c >= 1 && c <= 126;
+        const float step = __fmul_rn(common::decode_e4m3(std::uint8_t(valid ? c : 1)), global);
+        const float r    = __frcp_rn(step);
         std::uint32_t q;
         asm("{\n"
-            ".reg .b8 b0, b1;\n"
+            ".reg .b8 b0, b1, b2, b3;\n"
             "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
             "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-            "mov.b32 %0, {b0, b1, b0, b1};\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+            "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+            "mov.b32 %0, {b0, b1, b2, b3};\n"
             "}\n"
             : "=r"(q)
-            : "f"(__fmul_rn(v[0], r)), "f"(__fmul_rn(v[1], r)), "f"(__fmul_rn(v[2], r)), "f"(__fmul_rn(v[3], r)));
-        const float2 q01 = common::decode_nvfp4_e2m1x2(std::uint8_t(q));
-        const float2 q23 = common::decode_nvfp4_e2m1x2(std::uint8_t(q >> 8));
-        const float d0 = __fmaf_rn(-q01.x, step, v[0]), d1 = __fmaf_rn(-q01.y, step, v[1]);
-        const float d2 = __fmaf_rn(-q23.x, step, v[2]), d3 = __fmaf_rn(-q23.y, step, v[3]);
-        float e = __fmaf_rn(d3, d3, __fmaf_rn(d2, d2, __fmaf_rn(d1, d1, __fmul_rn(d0, d0))));
-        e       = __fadd_rn(e, __shfl_xor_sync(0xFFFFFFFFU, e, 1));
-        e       = __fadd_rn(e, __shfl_xor_sync(0xFFFFFFFFU, e, 2));
-        if (valid && (best == 0 || e < best_error)) {
-            best_error = e;
+            : "f"(__fmul_rn(v[0], r)), "f"(__fmul_rn(v[1], r)), "f"(__fmul_rn(v[2], r)), "f"(__fmul_rn(v[3], r)),
+              "f"(__fmul_rn(v[4], r)), "f"(__fmul_rn(v[5], r)), "f"(__fmul_rn(v[6], r)), "f"(__fmul_rn(v[7], r)));
+        float e[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float2 q01 = common::decode_nvfp4_e2m1x2(std::uint8_t(q >> (16 * h)));
+            const float2 q23 = common::decode_nvfp4_e2m1x2(std::uint8_t(q >> (16 * h + 8)));
+            const float d0 = __fmaf_rn(-q01.x, step, v[4 * h]), d1 = __fmaf_rn(-q01.y, step, v[4 * h + 1]);
+            const float d2 = __fmaf_rn(-q23.x, step, v[4 * h + 2]), d3 = __fmaf_rn(-q23.y, step, v[4 * h + 3]);
+            e[h] = __fmaf_rn(d3, d3, __fmaf_rn(d2, d2, __fmaf_rn(d1, d1, __fmul_rn(d0, d0))));
+        }
+        float error = __fadd_rn(e[0], e[1]);
+        error       = __fadd_rn(error, __shfl_xor_sync(0xFFFFFFFFU, error, 1));
+        if (valid && (best == 0 || error < best_error)) {
+            best_error = error;
             best       = c;
             best_codes = q;
         }
     }
     const bool nonzero = maximum > 0.F;
-    codes = nonzero ? std::uint16_t(best_codes) : std::uint16_t(0);
+    codes = nonzero ? best_codes : 0U;
     scale = nonzero ? std::uint8_t(best) : std::uint8_t(0);
 }
 
@@ -281,25 +295,25 @@ __global__ __launch_bounds__(kUpThreads, 2) void up_gate_mix(UpGateArgs a) {
             }
         }
         __syncwarp();
-        // Lanes 4k..4k+3 finish token k of each half: 8 bytes of x and a quarter of its group.
+        // Lanes 2k and 2k+1 finish token k: 16 bytes of x and half of its NVFP4 group.
         const int feature = f0 + j * kUpSubtile;
-#pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int token = pass * 8 + (lane >> 2), part = lane & 3;
+        {
+            const int token = lane >> 1, half = lane & 1;
             const int t     = t0 + warp * 16 + token;
-            const uint2 v   = *reinterpret_cast<const uint2*>(tile + token * 16 + (((token >> 1) & 1) << 3) + part * 2);
-            if (t < a.tokens)
-                *reinterpret_cast<uint2*>(a.x + std::int64_t(t) * 2048 + feature + part * 4) = v;
+            const uint4 v =
+                *reinterpret_cast<const uint4*>(tile + token * 16 + (((token >> 1) & 1) << 3) + half * 4);
+            if (a.x && t < a.tokens)
+                *reinterpret_cast<uint4*>(a.x + std::int64_t(t) * 2048 + feature + half * 8) = v;
             if (a.plane_codes) {
-                std::uint16_t codes;
+                std::uint32_t codes;
                 std::uint8_t scale;
                 quantize_plane_part(v, a.plane_scale, codes, scale);
                 const int row_index = a.row0 + t;
                 if (row_index < a.rows_padded) {
                     const bool real = row_index < a.rows;
-                    *reinterpret_cast<std::uint16_t*>(a.plane_codes + std::int64_t(row_index) * 1024 + feature / 2 + part * 2) =
-                        real ? codes : std::uint16_t(0);
-                    if (part == 0)
+                    *reinterpret_cast<std::uint32_t*>(a.plane_codes + std::int64_t(row_index) * 1024 +
+                                                      feature / 2 + half * 4) = real ? codes : 0U;
+                    if (half == 0)
                         a.plane_scales[common::nvfp4_scale_byte_offset(row_index, feature / 16, 2048)] =
                             real ? scale : std::uint8_t(0);
                 }

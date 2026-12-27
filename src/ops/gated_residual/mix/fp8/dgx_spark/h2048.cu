@@ -10,6 +10,7 @@
 #include "ops/gated_residual/mix/fp8/kernel/small.cuh"
 #include "ops/gated_residual/mix/fp8/kernel/small_mix.cuh"
 #include "ops/gated_residual/mix/fp8/kernel/tma_up.cuh"
+#include "ops/gated_residual/kernel/norm.cuh"
 #include "ops/gated_residual/operands.h"
 #include "ops/linear/kernels/fp8/fp8_template_launch.cuh"
 
@@ -258,6 +259,73 @@ const Bf* injection_weight(Weights w) {
     return w.injection ? static_cast<const Bf*>(w.injection->qdata) : nullptr;
 }
 
+// FP8 down and up codes and the BF16 injection rows of one mix (about 4 MiB).
+struct MixWeightStream {
+    const std::uint8_t* down;
+    const std::uint8_t* injection;
+    const std::uint8_t* up;
+};
+
+// Spread the whole weight stream of the mix over the grid as 16 KiB L2 bulk prefetches, down
+// rows first. Nothing waits on them: later loads of the same lines merge with the requests.
+__device__ __forceinline__ void prefetch_mix_weights(const MixWeightStream& w) {
+    constexpr int Piece      = 16384;
+    constexpr int Down       = G::kRank * G::kTotal / Piece;
+    constexpr int Injection  = G::kStreams * G::kTotal * int(sizeof(Bf)) / Piece;
+    constexpr int Up         = G::kTotal * G::kRank / Piece;
+    static_assert(G::kRank * G::kTotal % Piece == 0 && G::kStreams * G::kTotal * 2 % Piece == 0);
+    const int stride = int(gridDim.x * blockDim.x);
+    for (int i = int(blockIdx.x + threadIdx.x * gridDim.x); i < Down + Injection + Up;
+         i += stride) {
+        const std::uint8_t* base;
+        int index = i;
+        if (index < Down) {
+            base = w.down;
+        } else if ((index -= Down) < Injection) {
+            base = w.injection;
+            if (!base) continue;
+        } else {
+            index -= Injection;
+            base = w.up;
+        }
+        common::bulk_prefetch_l2(base + std::int64_t(index) * Piece, Piece);
+    }
+}
+
+// The combine/normalize pass of the staged small-M mix. While it waits for the producer of the
+// block output and normalizes, the weight stream of the projections that follow is already in
+// flight to L2; the projections are launched as its programmatic dependents.
+template <Form Kind, int Block, bool Streaming>
+__global__ __launch_bounds__(Block) void combine_norm_prefetch(hc::Operands o, MixWeightStream w) {
+    if (threadIdx.x == 0) pdl::trigger_dependents();
+    if (w.down) prefetch_mix_weights(w);
+    pdl::wait_for_dependencies();
+    hc::norm_vector_rows<G::kWidth, Kind, Block, Streaming>(o, 0);
+}
+
+void launch_combine_norm_prefetch(Weights w, hc::Operands o, cudaStream_t stream) {
+    // Up to 8 columns only; at larger M the projections stream the weights in fast enough.
+    const MixWeightStream weights = o.columns > 8 ? MixWeightStream{} : MixWeightStream{
+                                  static_cast<const std::uint8_t*>(w.down.weight.qdata),
+                                  w.injection
+                                      ? static_cast<const std::uint8_t*>(w.injection->qdata)
+                                      : nullptr,
+                                  static_cast<const std::uint8_t*>(w.up.weight.qdata)};
+    const auto submit = [&]<Form Kind>() {
+        // Same row kernels as the norm_combine op selects for these sizes.
+        if (o.columns <= 16)
+            CUDA_CHECK(pdl::launch_dependent({dim3(o.columns * G::kStreams), dim3(256), 0, stream},
+                                             combine_norm_prefetch<Kind, 256, false>, o, weights));
+        else
+            CUDA_CHECK(pdl::launch_dependent({dim3(o.columns * G::kStreams), dim3(128), 0, stream},
+                                             combine_norm_prefetch<Kind, 128, true>, o, weights));
+    };
+    if (o.injection)
+        submit.template operator()<Form::CombineNorm>();
+    else
+        submit.template operator()<Form::AddNorm>();
+}
+
 // A stream owns its residual update and publishes only the RMS needed to
 // reconstruct the normalized BF16 input in the two projections.
 template <bool Unit, bool Streaming, bool PdlTrigger = false>
@@ -374,8 +442,9 @@ void down_a16_split(Weights w, Fp8A16Operands input, UpOutput source, Storage s,
                 constexpr int Warps = Tokens <= 8 ? 8 : 4;
                 const auto grid     = dim3(G::kRank / 16 + (next ? 1 : 0),
                                            common::div_up(input.tokens, Tokens), Parts);
-                stage_down_direct<G, Tokens, Parts, Warps>
-                    <<<grid, Warps * 32, 0, stream>>>(input, injection_weight(w), s.partials);
+                CUDA_CHECK(pdl::launch_dependent({grid, dim3(Warps * 32), 0, stream},
+                                                 stage_down_direct<G, Tokens, Parts, Warps>, input,
+                                                 injection_weight(w), s.partials));
             } else {
                 const auto grid = dim3(G::kRank / 16 + (next ? 1 : 0),
                                        common::div_up(input.tokens, Tokens), Parts);
@@ -497,8 +566,7 @@ void launch_slice(Weights w, hc::Operands o, Bf* x, float* next, Plan plan, Stor
         if (plan.staged_combine) {
             auto norm_o       = o;
             norm_o.normalized = s.normalized;
-            hc::launch_norm_combine(o.injection ? Form::CombineNorm : Form::AddNorm, norm_o,
-                                    execution);
+            launch_combine_norm_prefetch(w, norm_o, stream);
             UpOutput output{s.normalized, x, o.columns};
             const Tensor input(s.normalized, w.down.weight.device, DType::BF16,
                                {G::kTotal, o.columns});

@@ -1,6 +1,7 @@
 // Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_i512_e256_k8.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_decode.cuh"
+#include <functional>
 #include <cstdlib>
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/dgx_spark/h2048_prefill.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/h2048_activation.cuh"
@@ -8,6 +9,9 @@
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/tma.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/a16.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/grouping.cuh"
+#include "ops/moe/kernels/cuda/routing/topk.cuh"
+#include "ops/linear/kernels/fp8/fp8_operands.h"
+#include "ops/common/quant/fp8.cuh"
 #include "ops/moe/kernels/cuda/output.cuh"
 #include <cuda_fp8.h>
 
@@ -58,6 +62,165 @@ struct SmallGrouping {
 
     __device__ bool pack(grouped::Groups) const { return true; }
 };
+
+// Arrival count of verify_control's router CTAs. Decode and verify run on one compute stream, so
+// one counter per device suffices; the last router CTA resets it.
+__device__ unsigned verify_control_arrivals;
+
+__device__ __forceinline__ float dot_fp8_eight(uint4 x, uint2 codes, float sum) {
+    const unsigned xs[]{x.x, x.y, x.z, x.w};
+    const unsigned ws[]{common::fp8_e4m3x2_to_bf16x2_bits(codes.x & 65535),
+                        common::fp8_e4m3x2_to_bf16x2_bits(codes.x >> 16),
+                        common::fp8_e4m3x2_to_bf16x2_bits(codes.y & 65535),
+                        common::fp8_e4m3x2_to_bf16x2_bits(codes.y >> 16)};
+    float odd = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        asm("{ .reg .b16 x0, x1, w0, w1;\n"
+            "  mov.b32 {x0,x1}, %2;\n"
+            "  mov.b32 {w0,w1}, %3;\n"
+            "  fma.rn.f32.bf16 %0, x0, w0, %0;\n"
+            "  fma.rn.f32.bf16 %1, x1, w1, %1; }"
+            : "+f"(sum), "+f"(odd)
+            : "r"(xs[j]), "r"(ws[j]));
+    }
+    return sum + odd;
+}
+
+constexpr int kRouterCtas = Shape::control_rows * 4 / 2; // two row partitions per CTA
+constexpr int kSharedCtas = I / 8;                       // one gate/up row pair per warp
+static_assert(I % 8 == 0);
+
+// Verify widths, one launch per MoE layer before the experts:
+//  - router CTAs: router_token_tile's partial scores (two row partitions per CTA, each with the
+//    same four-warp reduction); the last router CTA to arrive then runs select_routes' ranking
+//    and softmax for every token and group_small's grouping, so routes and groups are those of
+//    the separate kernels;
+//  - shared CTAs: the shared expert's FP8 gate/up for every token (one row pair per warp) and
+//    its SwiGLU product, as decode_control_shared computes it for one token.
+template <int Tokens>
+__global__ __launch_bounds__(2 * 128) void verify_control(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
+    Fp8A16Operands shared, __nv_bfloat16* __restrict__ product, float* scores, int* ids,
+    float* alpha, float* beta, TokenValidity validity, ExpertSubsetKind subset, const int* mask,
+    grouped::Groups g, SmallGrouping policy, int columns) {
+    constexpr int Partitions = 4, Warps = 4, Rows = Shape::control_rows;
+    static_assert(Tokens <= 8 && E == 2 * 128);
+    __shared__ float partial[2][Warps][Tokens];
+    __shared__ float reduced[Tokens][Rows];
+    __shared__ float selected[8][K];
+    __shared__ int counts[E], ranks[K * Tokens];
+    __shared__ bool last;
+    const int tid = threadIdx.x;
+    if (blockIdx.x >= kRouterCtas) {
+        constexpr int Steps = H / 8 / 32;
+        const int warp = tid >> 5, lane = tid & 31;
+        const int row  = (blockIdx.x - kRouterCtas) * 8 + warp;
+        const auto* gate_codes = shared.codes + std::int64_t(row) * H + lane * 8;
+        const auto* up_codes   = gate_codes + std::int64_t(I) * H;
+        uint2 gc[Steps], uc[Steps];
+#pragma unroll
+        for (int i = 0; i < Steps; ++i) {
+            gc[i] = common::load_vec<uint2>(gate_codes + i * 256);
+            uc[i] = common::load_vec<uint2>(up_codes + i * 256);
+        }
+        const float gate_scale = __bfloat162float(shared.scales[row]);
+        const float up_scale   = __bfloat162float(shared.scales[row + I]);
+#pragma unroll 1
+        for (int t = 0; t < Tokens; ++t) {
+            float gate = 0, up = 0;
+#pragma unroll
+            for (int i = 0; i < Steps; ++i) {
+                const auto values =
+                    common::load_vec<uint4>(x + std::int64_t(t) * H + (lane + 32 * i) * 8);
+                gate = dot_fp8_eight(values, gc[i], gate);
+                up   = dot_fp8_eight(values, uc[i], up);
+            }
+            gate = common::warp_reduce_sum(gate);
+            up   = common::warp_reduce_sum(up);
+            if (!lane)
+                product[t * I + row] =
+                    __float2bfloat16_rn(common::silu(gate * gate_scale) * (up * up_scale));
+        }
+        return;
+    }
+    const int half = tid >> 7, local = tid & 127;
+    const int unit = blockIdx.x * 2 + half;
+    const int row = unit / Partitions, partition = unit % Partitions;
+    const int warp = local >> 5, lane = local & 31;
+    const int k       = partition * (H / Partitions) + local * 4;
+    const auto weight = common::load_vec<uint2>(control + std::int64_t(row) * H + k);
+    const auto w0 = common::bf16x2_bits_to_float2(weight.x);
+    const auto w1 = common::bf16x2_bits_to_float2(weight.y);
+    float accumulator[Tokens];
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+        const auto input = common::load_vec<uint2>(x + std::int64_t(token) * H + k);
+        const auto x0    = common::bf16x2_bits_to_float2(input.x);
+        const auto x1    = common::bf16x2_bits_to_float2(input.y);
+        float sum          = fmaf(w0.x, x0.x, 0.0F);
+        sum                = fmaf(w0.y, x0.y, sum);
+        sum                = fmaf(w1.x, x1.x, sum);
+        accumulator[token] = fmaf(w1.y, x1.y, sum);
+    }
+#pragma unroll
+    for (int token = 0; token < Tokens; ++token) {
+        const float sum = common::warp_reduce_sum(accumulator[token]);
+        if (!lane) partial[half][warp][token] = sum;
+    }
+    __syncthreads();
+    if (!warp) {
+        if (lane < Tokens) {
+            float sum = 0;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) sum += partial[half][w][lane];
+            scores[(std::int64_t(lane) * Rows + row) * Partitions + partition] = sum;
+        }
+        __threadfence();
+    }
+    __syncthreads();
+    if (!tid) last = atomicAdd(&verify_control_arrivals, 1) == kRouterCtas - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    // select_routes<Shape, true>: the four partition sums of a row, in partition order.
+    const auto* rows = reinterpret_cast<const float4*>(scores);
+#pragma unroll
+    for (int i = tid; i < Tokens * Rows; i += 2 * 128) {
+        const float4 parts = __ldcg(rows + i);
+        float sum          = 0;
+        sum += parts.x;
+        sum += parts.y;
+        sum += parts.z;
+        sum += parts.w;
+        reduced[i / Rows][i % Rows] = sum;
+    }
+    __syncthreads();
+    if (const int token = tid >> 5; token < Tokens) {
+        const bool live = validity.contains(token);
+        routing::select_experts<Shape>(live ? reduced[token] : nullptr, ids + token * K,
+                                       alpha + token * K, beta + token, selected[token], live);
+    }
+    __syncthreads();
+    // group_small<E, K, kSingleBlock, false> with SmallGrouping.
+    counts[tid] = 0;
+    __syncthreads();
+    for (int a = tid; a < K * Tokens; a += E) {
+        const int expert = __ldcg(ids + a);
+        ranks[a] = expert_in_subset(subset, mask, expert) ? atomicAdd(counts + expert, 1) : -1;
+    }
+    __syncthreads();
+    policy.publish_groups(g, counts[tid], columns);
+    __syncthreads();
+    for (int a = tid; a < K * Tokens; a += E) {
+        if (ranks[a] >= 0) {
+            const int e    = __ldcg(ids + a);
+            const int rank = counts[e] == Tokens ? a / K : ranks[a];
+            g.assignments[g.offsets[e] + rank] = a;
+        }
+    }
+    if (!tid) verify_control_arrivals = 0;
+}
 
 template <int Warps>
 __global__ __launch_bounds__(Warps * 32, 3) void decode_vector_gate(
@@ -227,8 +390,11 @@ __device__ __forceinline__ void dot_nvfp4_decoded(const unsigned (&w)[8], uint4 
     }
 }
 
+// Resident CTAs per SM of the vector gate: a wider MaxLoad needs more registers.
+constexpr int vector_gate_ctas(int load) { return load > 2 ? 3 : 4; }
+
 template <int Warps, int MaxLoad>
-__global__ __launch_bounds__(Warps * 32, 4) void grouped_vector_gate(
+__global__ __launch_bounds__(Warps * 32, vector_gate_ctas(MaxLoad)) void grouped_vector_gate(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView bank, grouped::Groups groups,
     grouped::A16Product product, int maximum_load, const int* selected) {
     if (selected && *selected != 0) return;
@@ -390,10 +556,40 @@ void project_a16(const Tensor& x, const ExpertMatrixDeviceView& bank, int column
         grouped::Nvfp4A16Dispatch{}, selected, 0);
 }
 
+// The shared expert's side stream (one per host thread and device): in prefill token passes its
+// gate/up runs there while the memory-bound routed down leaves the tensor cores mostly idle; in
+// small verify batches it runs beside the routing (launch_shared_gate_beside).
+struct SideStream {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t fork = nullptr, join = nullptr;
+};
+
+SideStream& side_stream() {
+    constexpr int kDevices = 16;
+    thread_local SideStream streams[kDevices];
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (device >= kDevices) throw std::logic_error("shared side stream: device index out of range");
+    auto& side = streams[device];
+    if (!side.stream) {
+        // The first use may come during a graph capture (decode / verify branches).
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+        int least = 0, greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&side.stream, cudaStreamNonBlocking, greatest));
+        CUDA_CHECK(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming));
+        CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+    }
+    return side;
+}
+
 template <int Columns>
 void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, const float* alpha,
                 int jobs, int tokens, CudaExecutionView execution, const int* selected,
-                const int4* pass_jobs = nullptr, const int* pass_counts = nullptr, int* slab_ready = nullptr) {
+                const int4* pass_jobs = nullptr, const int* pass_counts = nullptr, int* slab_ready = nullptr,
+                const std::function<void()>& before_down = {}) {
     const float gu = experts.activation_calibration.gate_up.scalar_divisor();
     const float dn = experts.activation_calibration.down.scalar_divisor();
     if constexpr (Columns == 128) {
@@ -403,6 +599,7 @@ void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, con
         (void)selected;
         prefill::launch<true, 128, 128, 3, 1>(experts.bank.gate_up, s, gu, dn, alpha, jobs,
                                               execution.stream(), false, prefill::kWeightLines);
+        if (before_down) before_down();
         prefill::launch<false, 128, 128, 2, 2>(experts.bank.down, s, gu, dn, alpha, jobs,
                                                execution.stream(), true,
                                                prefill::kWeightLines | prefill::kHalfSum,
@@ -430,11 +627,17 @@ void project_a4(const CudaSwiGLUExperts& experts, const grouped::Storage& s, con
 // weights stream through L2.
 bool early_shared_quantize() { return true; }
 
+// The grouped path quantizes the expert inputs to NVFP4 (A4 kernels for heavily loaded experts).
+bool input_codes_a4(const CudaSwiGLUExperts& experts, const Storage& s) {
+    return s.experts.input_codes && contraction::affine(experts.bank.gate_up, H, 2 * I) &&
+           contraction::affine(experts.bank.down, I, H);
+}
+
 // Returns true when routed_sum holds FP16 sums (prefill token passes).
 bool launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                     ExpertSubset subset, const ScaledSwiGLUTerm* deferred_shared, const Storage& s,
                     CudaExecutionView execution, bool& shared_product_quantized,
-                    bool input_prepared) {
+                    bool input_prepared, bool grouped) {
     const int tokens = x.ne[1], assignments = tokens * K;
     const int columns = job_columns(tokens), jobs = assignments / columns + E;
     const auto* ids   = static_cast<const int*>(routes.ids.data);
@@ -442,15 +645,16 @@ bool launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
     const auto* alpha = static_cast<const float*>(routes.coefficients.data);
     const auto stream = execution.stream();
     const auto& e     = s.experts;
-    const bool a4     = e.input_codes && contraction::affine(experts.bank.gate_up, H, 2 * I) &&
-                    contraction::affine(experts.bank.down, I, H);
+    const bool a4     = input_codes_a4(experts, s);
     const bool fuse_shared_fp8 =
         a4 && deferred_shared && shared_a8(tokens, deferred_shared->weights.gate_up.policy);
     auto* selected = a4 ? s.a4_selected : nullptr;
     int4* pass_jobs  = nullptr;
     int* pass_counts = nullptr;
     int* slab_ready  = nullptr;
-    if (tokens <= kSingleBlock) {
+    if (grouped) {
+        // launch_verify_control grouped the routes.
+    } else if (tokens <= kSingleBlock) {
         block_scaled::group_small<E, K, kSingleBlock, false><<<1, E, 0, stream>>>(
             ids, subset.kind, mask, e.groups, tokens, columns, nullptr,
             SmallGrouping{selected, e.routed_sum, tokens, !a4});
@@ -485,22 +689,39 @@ bool launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
                 static_cast<const __nv_bfloat16*>(x.data), e, gu, selected,
                 fuse_shared_fp8 ? s.shared_quantized.codes : nullptr,
                 fuse_shared_fp8 ? s.shared_quantized.scales : nullptr, slab_ready != nullptr);
-        // Consume L2-hot shared FP8 codes before routed expert weights stream through L2.
-        if (deferred_shared)
+        // Prefill token passes: the shared gate/up overlaps the routed down on the side
+        // stream. Otherwise it consumes the L2-hot shared FP8 codes before the routed expert
+        // weights stream through L2.
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        const bool overlap_shared = deferred_shared && columns == 128 && slab_ready &&
+                                    capture == cudaStreamCaptureStatusNone;
+        if (deferred_shared && !overlap_shared)
             shared_product_quantized =
-                launch_shared_gate(x, *deferred_shared, s, execution, fuse_shared_fp8,
+                launch_shared_gate(x, *deferred_shared, s, stream, fuse_shared_fp8,
                                    columns == 128 && early_shared_quantize());
+        const auto shared_beside_down = [&] {
+            auto& side = side_stream();
+            CUDA_CHECK(cudaEventRecord(side.fork, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
+            shared_product_quantized = launch_shared_gate(x, *deferred_shared, s, side.stream,
+                                                          fuse_shared_fp8, early_shared_quantize());
+            CUDA_CHECK(cudaEventRecord(side.join, side.stream));
+        };
         if (columns == 16)
             project_a4<16>(experts, e, alpha, jobs, tokens, execution, selected);
         else if (columns == 32)
             project_a4<32>(experts, e, alpha, jobs, tokens, execution, selected);
         else if (columns == 64)
             project_a4<64>(experts, e, alpha, jobs, tokens, execution, selected);
-        else
+        else {
             project_a4<128>(experts, e, alpha, jobs, tokens, execution, selected, pass_jobs,
-                            pass_counts, slab_ready);
+                            pass_counts, slab_ready,
+                            overlap_shared ? std::function<void()>(shared_beside_down) : nullptr);
+            if (overlap_shared) CUDA_CHECK(cudaStreamWaitEvent(stream, side_stream().join, 0));
+        }
     } else {
-        if (deferred_shared) launch_shared_gate(x, *deferred_shared, s, execution, false);
+        if (deferred_shared) launch_shared_gate(x, *deferred_shared, s, stream, false);
         if (tokens > kSingleBlock) {
             CUDA_CHECK(
                 cudaMemsetAsync(e.routed_sum, 0, std::size_t(tokens) * H * sizeof(float), stream));
@@ -517,18 +738,36 @@ bool launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
         };
         if (a16_compensated(tokens)) {
             constexpr int kGateWarps = 8, kDownWarps = 8, kVectorLoad = 2, kDownRows = 2;
+            constexpr int kVerifyLoad = 4;
             const int sms       = execution.multiprocessor_count();
-            const int gate_grid = std::min(jobs * (I / kGateWarps), 4 * sms);
-            const int down_grid = std::min(jobs * (H / (kDownWarps * 2 * kDownRows)), 3 * sms);
-            grouped_vector_gate<kGateWarps, kVectorLoad><<<gate_grid, kGateWarps * 32, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, e.groups,
-                e.a16_product, kVectorLoad, selected);
-            grouped_vector_down<kDownWarps, kVectorLoad, kDownRows>
-                <<<down_grid, kDownWarps * 32, 0, stream>>>(experts.bank.down, e.groups,
-                                                            e.a16_product, alpha, e.routed_sum,
-                                                            kVectorLoad, selected);
-            if (tokens > kVectorLoad) project.template operator()<8, 64, true>(kVectorLoad, 8);
-            if (tokens > 8) project.template operator()<16, 64, true>(8, tokens);
+            const auto vector_gate = [&]<int Load>() {
+                const int grid = std::min(jobs * (I / kGateWarps), vector_gate_ctas(Load) * sms);
+                grouped_vector_gate<kGateWarps, Load><<<grid, kGateWarps * 32, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, e.groups,
+                    e.a16_product, Load, selected);
+            };
+            const auto vector_down = [&] {
+                const int grid = std::min(jobs * (H / (kDownWarps * 2 * kDownRows)), 3 * sms);
+                grouped_vector_down<kDownWarps, kVectorLoad, kDownRows>
+                    <<<grid, kDownWarps * 32, 0, stream>>>(experts.bank.down, e.groups,
+                                                           e.a16_product, alpha, e.routed_sum,
+                                                           kVectorLoad, selected);
+            };
+            if (tokens <= kVerifyLoad) {
+                // Verify widths: the vector gate takes every expert (no load exceeds the token
+                // count) in place of the tensor-core gate pass; the down keeps the MMA pass for
+                // loads above kVectorLoad, which measured faster than a wider vector down.
+                vector_gate.template operator()<kVerifyLoad>();
+                vector_down();
+                if (tokens > kVectorLoad)
+                    project_a16<false, 8, 128, true>(x, experts.bank.down, columns, jobs, alpha,
+                                                     e, execution, kVectorLoad, 8, selected);
+            } else {
+                vector_gate.template operator()<kVectorLoad>();
+                vector_down();
+                project.template operator()<8, 64, true>(kVectorLoad, 8);
+                if (tokens > 8) project.template operator()<16, 64, true>(8, tokens);
+            }
         } else {
             project.template operator()<32, 128, false>(0, tokens);
         }
@@ -538,6 +777,51 @@ bool launch_grouped(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 }
 
 } // namespace
+
+bool launch_verify_control(const Tensor& x, const MoeWeights& weights,
+                           const CudaSwiGLUExperts& experts, const ScaledSwiGLUTerm& shared,
+                           const ExpertRoutes& routes, const Tensor& coefficient,
+                           const routing::RouteStorage& router, ExpertSubset subset,
+                           const Storage& s, TokenValidity validity, CudaExecutionView execution) {
+    const int tokens = x.ne[1];
+    if (!verify_control_tokens(tokens) || subset.kind == ExpertSubsetKind::None ||
+        weights.control.n != Shape::control_rows || weights.control.k != H)
+        return false;
+    const auto& e = s.experts;
+    // As launch_grouped's group_small.
+    const bool a4 = input_codes_a4(experts, s);
+    const SmallGrouping policy{a4 ? s.a4_selected : nullptr, e.routed_sum, tokens, !a4};
+    const auto launch = [&]<int T>() {
+        verify_control<T><<<kRouterCtas + kSharedCtas, 2 * 128, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weights.control.qdata),
+            fp8_a16_operands(x, shared.weights.gate_up.weight),
+            static_cast<__nv_bfloat16*>(s.shared_product.data), router.scores,
+            static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+            static_cast<float*>(coefficient.data), validity, subset.kind,
+            static_cast<const int*>(subset.mask.data), e.groups, policy, job_columns(tokens));
+    };
+    switch (tokens) {
+    case 2: launch.template operator()<2>(); break;
+    case 3: launch.template operator()<3>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 7: launch.template operator()<7>(); break;
+    default: launch.template operator()<8>(); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+void launch_shared_gate_beside(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
+                               cudaStream_t stream) {
+    auto& side = side_stream();
+    CUDA_CHECK(cudaEventRecord(side.fork, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(side.stream, side.fork, 0));
+    launch_shared_gate(x, term, s, side.stream);
+    CUDA_CHECK(cudaEventRecord(side.join, side.stream));
+}
 
 bool prefill_router_quantize(const Tensor& x, const CudaSwiGLUExperts& experts,
                              const ScaledSwiGLUTerm* shared, const Storage& s,
@@ -562,7 +846,8 @@ bool prefill_router_quantize(const Tensor& x, const CudaSwiGLUExperts& experts,
 void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& experts,
             const ExpertRoutes& routes, ExpertSubset subset, const ScaledSwiGLUTerm* shared,
             MoeEpilogue mode, Tensor& destination, const Storage& s, TokenValidity validity,
-            CudaExecutionView execution, bool shared_prepared, bool input_prepared) {
+            CudaExecutionView execution, bool shared_prepared, bool input_prepared,
+            bool shared_beside, bool grouped) {
     const int tokens    = x.ne[1];
     const auto stream   = execution.stream();
     const auto* ids     = static_cast<const int*>(routes.ids.data);
@@ -576,7 +861,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
     };
     const bool defer_shared =
         shared && !shared_prepared && subset.kind != ExpertSubsetKind::None && tokens != kDecode;
-    if (shared && !shared_prepared && !defer_shared) launch_shared_gate(x, *shared, s, execution);
+    if (shared && !shared_prepared && !defer_shared) launch_shared_gate(x, *shared, s, stream);
     if (subset.kind != ExpertSubsetKind::None) {
         if (tokens == kDecode) {
             constexpr int warps  = 8;
@@ -601,8 +886,9 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             return;
         }
         routed_f16 = launch_grouped(x, experts, routes, subset, defer_shared ? shared : nullptr, s,
-                                    execution, shared_product_quantized, input_prepared);
+                                    execution, shared_product_quantized, input_prepared, grouped);
     }
+    if (shared_beside) CUDA_CHECK(cudaStreamWaitEvent(stream, side_stream().join, 0));
     if (shared) {
         launch_shared_down(x, *shared, mode, destination, s, validity, execution, routed_f16,
                            shared_product_quantized);

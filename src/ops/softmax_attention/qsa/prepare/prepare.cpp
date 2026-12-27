@@ -242,14 +242,17 @@ void qsa_prepare_update(const QsaProjectionView& p, const QsaPrepareParameters& 
                         const QsaRaggedBatchView& batch, const Tensor& rope,
                         const ConstQsaTailStateView& before, QsaCacheView cache,
                         QsaTailStateView after, Tensor& query, Tensor& index_query,
-                        MemoryArena& workspace, CudaExecutionView execution) {
+                        MemoryArena& workspace, CudaExecutionView execution, bool defer_query) {
     const detail::qsa::ViewValidation v{"qsa_prepare_update", execution.device()};
+    v.require(!defer_query || qsa_defers_query(cache.main.storage, int(p.query.ne[1]),
+                                               int(p.key.ne[1]), batch.ragged, parameters),
+              "deferred query");
     validate_update(v, {p.key, p.value, p.index_key}, parameters.kv, batch, rope, before, cache,
                     after, workspace);
     validate_queries(v, p, parameters, packed_metadata(batch), rope, before, {}, query, index_query,
                      &batch.ragged, &after);
     detail::qsa::launch_prepare_update(p, parameters, batch, rope, before, cache, after, query,
-                                       index_query, execution);
+                                       index_query, execution, defer_query);
 }
 
 void qsa_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPrepareParameters& parameters,

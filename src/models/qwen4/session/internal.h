@@ -1,6 +1,8 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "models/qwen4/session/session.h"
+#include "models/common/speculative/copy_draft.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4/state/continuation.h"
 #include "models/qwen4/definition.h"
@@ -100,6 +102,7 @@ struct Sequence {
     bool computing                = false;
     SpeculativeStats speculative;
     speculative::SequenceSpeculativeState speculative_state;
+    speculative::CopyDraftSource copy_drafts;
 };
 
 struct Suspended {
@@ -226,6 +229,8 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
+    // The round verifies drafts copied from the request text.
+    bool copied = false;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

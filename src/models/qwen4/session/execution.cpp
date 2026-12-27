@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/session/internal.h"
 
 #include "models/common/speculative/growth.h"
@@ -204,6 +205,12 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         if (adaptive_length) adaptive.reserve(members.size());
         if (measure_cost) frontiers.reserve(members.size());
         std::vector<speculative::RowGrowth> growth(members.size());
+        // One unconstrained row can verify a copied proposal in place of DFlash2 drafts.
+        const bool copy_round_allowed =
+            p.shape.speculative == SpeculativeBackend::DFlash2 && members.size() == 1 &&
+            !selection.budgets.empty() && (constrained.empty() || !constrained[0]);
+        std::vector<TokenId> copied;
+        std::uint32_t ordinary_hard = 0;
         const auto mark = p.next_membership_mark();
         for (std::size_t b = 0; b < members.size(); ++b) {
             auto& s      = p.sequence(members[b]);
@@ -216,9 +223,14 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             s.membership_mark = mark;
             const auto room        = p.shape.max_context - f - 1;
             const bool can_propose = options.mtp() ? f != 0 : p.shape.draft_tokens <= room;
-            const auto hard =
+            ordinary_hard =
                 can_propose ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
                             : 0U;
+            if (copy_round_allowed)
+                (void)s.copy_drafts.propose(
+                    s.ledger.view(), s.ledger.input_size(),
+                    std::min({p.shape.verify_drafts(), selection.draft_budget(b), room}), copied);
+            const auto hard = copied.empty() ? ordinary_hard : std::uint32_t(copied.size());
             limits.push_back({0, hard, hard});
             if (measure_cost) frontiers.push_back(f);
             if (adaptive_length) adaptive.push_back({limits.back(), f, &s.speculative_state});
@@ -235,15 +247,36 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         for (std::size_t b = 0; b < adaptive.size(); ++b) adaptive[b].member = limits[b];
         const auto n     = static_cast<std::uint32_t>(members.size());
         const auto shape = p.plan.batches->decode(n, n);
-        const auto path  = p.plan.decode_path;
-        tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
-                                    p.cost_model, limits, adaptive, p.shape.max_context);
+        auto path        = p.plan.decode_path;
+        if (!copied.empty())
+            copied.resize(std::min<std::size_t>(copied.size(), limits[0].granted_limit));
+        tx.copied = !copied.empty() && shape.rows == n && shape.attention_rows == n;
+        if (tx.copied) {
+            const auto extent = static_cast<std::uint32_t>(copied.size());
+            path              = ExecutionPath::Eager;
+            tx.round          = speculative::DecodeRoundPlan::freeze(
+                p.shape.speculative, p.shape.verify_drafts(), 1, limits,
+                speculative::RoundRoute::eager(shape, p.shape.speculative,
+                                               p.shape.verify_drafts(), extent),
+                {extent});
+        } else {
+            if (!copied.empty()) {
+                // The single row falls back to its ordinary proposal grant.
+                copied.clear();
+                limits[0].hard_limit    = ordinary_hard;
+                limits[0].granted_limit = std::min(limits[0].granted_limit, ordinary_hard);
+                if (!adaptive.empty()) adaptive[0].member = limits[0];
+            }
+            tx.round =
+                selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
+                                 p.cost_model, limits, adaptive, p.shape.max_context);
+        }
         if (!tx.round) return {};
         if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
-        if (measure_cost)
+        if (measure_cost && !tx.copied)
             tx.cost_query = speculative::CostQuery::from_plan(options.speculative, *tx.round,
                                                               frontiers, p.shape.max_context);
         tx.record_online_cost = selection.record_online_cost;
@@ -265,8 +298,8 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 : nullptr;
         if (tx.round->route().width > 1) {
             tx.kind        = Kind::Speculative;
-            work.operation = SpeculativeWork{
-                tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            work.operation = SpeculativeWork{tx.rows, {extents.begin(), extents.end()}, shape,
+                                             std::move(geometry), std::move(copied)};
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

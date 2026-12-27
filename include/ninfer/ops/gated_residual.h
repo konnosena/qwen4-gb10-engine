@@ -282,6 +282,8 @@ struct HcResidualChain {
     bool packed_input             = false;
     bool keep_packed              = false;
     const Nvfp4Activation* planes = nullptr;
+    // Only the planes are read: the BF16 x is not written when the planes are.
+    bool planes_only = false;
 };
 
 struct HcChainResult {

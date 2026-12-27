@@ -61,27 +61,17 @@ void quantize_activation(const Tensor& x, const Nvfp4Activation& planes, cudaStr
     CUDA_CHECK(cudaGetLastError());
 }
 
-void project(const Tensor& x, const PanelWeight& w, std::span<const Tensor> outputs,
-             MemoryArena& arena, cudaStream_t stream, const Nvfp4Activation* activation) {
+namespace {
+
+// Quantizes x unless `activation` holds its planes, then runs the GEMM into args.out.
+template <bool Fp8Out>
+void launch(const Tensor& x, const PanelWeight& w, gemm::Args& args, std::int32_t begin,
+            std::int32_t count, MemoryArena& arena, cudaStream_t stream,
+            const Nvfp4Activation* activation) {
     const std::int32_t m = x.ne[1];
-    if (!w.data || w.n % kPanelRows || w.k % gemm::kStageK || x.ne[0] != w.k || m <= 0 ||
-        outputs.empty() || outputs.size() > static_cast<std::size_t>(gemm::kMaxSegments))
-        throw std::invalid_argument("dense NVFP4 GEMM: invalid weight or activation");
-    gemm::Args args{};
-    std::int32_t begin = 0;
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-        const Tensor& o = outputs[i];
-        if (o.dtype != DType::BF16 || o.ne[1] != m || o.ne[0] <= 0 || o.ne[0] % kPanelRows ||
-            !o.is_contiguous() || !aligned16(o.data))
-            throw std::invalid_argument("dense NVFP4 GEMM: invalid output segment");
-        args.out.data[i]  = static_cast<__nv_bfloat16*>(o.data);
-        args.out.begin[i] = begin;
-        begin += o.ne[0];
-    }
     if (begin != w.n) throw std::invalid_argument("dense NVFP4 GEMM: outputs do not partition N");
-    for (std::size_t i = outputs.size(); i <= static_cast<std::size_t>(gemm::kMaxSegments); ++i)
-        args.out.begin[i] = begin;
-    args.out.count = static_cast<std::int32_t>(outputs.size());
+    for (std::int32_t i = count; i <= gemm::kMaxSegments; ++i) args.out.begin[i] = begin;
+    args.out.count = count;
 
     auto scope        = arena.scope();
     const auto padded = nvfp4_activation_rows(m);
@@ -111,16 +101,63 @@ void project(const Tensor& x, const PanelWeight& w, std::span<const Tensor> outp
     args.token_tiles = (padded + gemm::kBlockTokens - 1) / gemm::kBlockTokens;
     args.alpha       = w.activation_global * w.weight_global;
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(gemm::gemm_kernel,
+        CUDA_CHECK(cudaFuncSetAttribute(gemm::gemm_kernel<Fp8Out>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         gemm::kSmemBytes));
         return true;
     }();
     (void)configured;
     const int tiles = args.token_tiles * args.panels;
-    gemm::gemm_kernel<<<std::min(tiles, multiprocessors()), gemm::kThreads, gemm::kSmemBytes,
-                        stream>>>(activation_code_map(planes.codes, padded, w.k), args);
+    gemm::gemm_kernel<Fp8Out><<<std::min(tiles, multiprocessors()), gemm::kThreads,
+                                gemm::kSmemBytes, stream>>>(
+        activation_code_map(planes.codes, padded, w.k), args);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void check_operands(const Tensor& x, const PanelWeight& w, std::size_t outputs) {
+    if (!w.data || w.n % kPanelRows || w.k % gemm::kStageK || x.ne[0] != w.k || x.ne[1] <= 0 ||
+        outputs == 0 || outputs > static_cast<std::size_t>(gemm::kMaxSegments))
+        throw std::invalid_argument("dense NVFP4 GEMM: invalid weight or activation");
+}
+
+} // namespace
+
+void project(const Tensor& x, const PanelWeight& w, std::span<const Tensor> outputs,
+             MemoryArena& arena, cudaStream_t stream, const Nvfp4Activation* activation) {
+    check_operands(x, w, outputs.size());
+    const std::int32_t m = x.ne[1];
+    gemm::Args args{};
+    std::int32_t begin = 0;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const Tensor& o = outputs[i];
+        if (o.dtype != DType::BF16 || o.ne[1] != m || o.ne[0] <= 0 || o.ne[0] % kPanelRows ||
+            !o.is_contiguous() || !aligned16(o.data))
+            throw std::invalid_argument("dense NVFP4 GEMM: invalid output segment");
+        args.out.data[i]  = o.data;
+        args.out.begin[i] = begin;
+        begin += o.ne[0];
+    }
+    launch<false>(x, w, args, begin, static_cast<std::int32_t>(outputs.size()), arena, stream,
+                  activation);
+}
+
+void project_fp8(const Tensor& x, const PanelWeight& w, std::span<const SegmentOutput> outputs,
+                 MemoryArena& arena, cudaStream_t stream, const Nvfp4Activation* activation) {
+    check_operands(x, w, outputs.size());
+    gemm::Args args{};
+    std::int32_t begin = 0;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const SegmentOutput& o = outputs[i];
+        if (o.rows <= 0 || o.rows % kPanelRows || !aligned16(o.data) ||
+            reinterpret_cast<std::uintptr_t>(o.fp8_scales) % 4)
+            throw std::invalid_argument("dense NVFP4 GEMM: invalid output segment");
+        args.out.data[i]   = o.data;
+        args.out.scales[i] = o.fp8_scales;
+        args.out.begin[i]  = begin;
+        begin += o.rows;
+    }
+    launch<true>(x, w, args, begin, static_cast<std::int32_t>(outputs.size()), arena, stream,
+                 activation);
 }
 
 } // namespace ninfer::ops::detail::dense_nvfp4

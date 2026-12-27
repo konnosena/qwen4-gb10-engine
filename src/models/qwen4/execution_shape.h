@@ -1,8 +1,20 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
+#include "models/common/speculative/copy_draft.h"
 #include "ninfer/types.h"
 
+#include <algorithm>
+
 namespace ninfer::models::qwen4 {
+
+// Drafts one verification carries per row. DFlash2 rounds also verify copied proposals.
+[[nodiscard]] inline std::uint32_t verify_draft_capacity(SpeculativeBackend backend,
+                                                         std::uint32_t draft_tokens) noexcept {
+    return backend == SpeculativeBackend::DFlash2 && draft_tokens
+               ? std::max(draft_tokens, speculative::kCopyDraftLimit)
+               : draft_tokens;
+}
 
 struct ExecutionShape {
     std::uint32_t max_context, max_concurrency, prefill_chunk, draft_tokens;
@@ -16,6 +28,10 @@ struct ExecutionShape {
 
     SpeculativeBackend speculative = SpeculativeBackend::None;
     bool narrow_dflash_targets     = false;
+
+    [[nodiscard]] std::uint32_t verify_drafts() const noexcept {
+        return verify_draft_capacity(speculative, draft_tokens);
+    }
 
     bool operator==(const ExecutionShape&) const = default;
 };

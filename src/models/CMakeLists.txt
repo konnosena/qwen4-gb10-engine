@@ -1,3 +1,4 @@
+# Modified in 2026 by Qwen4 GB10 contributors.
 # Definitions and immutable weights are independent of execution ownership.
 add_library(ninfer_model_loading STATIC
   registry.cpp
@@ -62,6 +63,7 @@ add_library(ninfer_model_control STATIC
   common/context/work.cpp
   common/speculative/calibration.cpp
   common/speculative/controller.cpp
+  common/speculative/copy_draft.cpp
   common/speculative/cost_model.cpp
   common/speculative/growth.cpp
   common/speculative/round_plan.cpp)

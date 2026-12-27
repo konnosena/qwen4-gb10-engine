@@ -1,8 +1,10 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/buffers.h"
 #include "ninfer/ops/sampling.h"
 #include "models/common/vocabulary.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
 #include "models/qwen4/execution/workspace.h"
+#include "models/qwen4/execution_shape.h"
 
 #include <algorithm>
 
@@ -54,8 +56,12 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     const auto index_key = dimension(c.text.qsa.index_key_width());
     const auto batch     = dimension(o.max_concurrency);
     const auto sequence  = execution::sequence_parallel_policy(ranks);
-    const auto width =
-        dimension(c.mtp || c.draft ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
+    const auto width = dimension(
+        c.mtp || c.draft
+            ? std::uint64_t(verify_draft_capacity(o.speculative.backend,
+                                                  o.speculative.draft_tokens)) +
+                  1
+            : 1);
     const auto positions = dimension(std::max<std::uint64_t>(chunk, std::uint64_t(batch) * width));
     const auto tensor    = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                             const char* label) { return b.add_tensor(dtype, shape, 256, label); };

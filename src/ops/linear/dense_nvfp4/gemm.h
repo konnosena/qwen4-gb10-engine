@@ -25,6 +25,21 @@ inline constexpr std::int32_t kMinPrefillTokens = 512;
 void project(const Tensor& x, const PanelWeight& w, std::span<const Tensor> outputs,
              MemoryArena& arena, cudaStream_t stream, const Nvfp4Activation* activation = nullptr);
 
+// Output segment of project_fp8. With fp8_scales: FP8 E4M3 codes [rows, M] (one byte per value,
+// rows contiguous per token) and FP32 scales [rows / 128, M], value = code * scale with scale =
+// amax / 448 of the BF16-rounded values of each 128-row block (the input format of the FP8 path
+// of gdn_prefill_v2). Without: BF16 [rows, M] as in project.
+struct SegmentOutput {
+    void* data;
+    float* fp8_scales;
+    std::int32_t rows;
+};
+
+// As project, with outputs whose rows partition N in multiples of 128.
+void project_fp8(const Tensor& x, const PanelWeight& w, std::span<const SegmentOutput> outputs,
+                 MemoryArena& arena, cudaStream_t stream,
+                 const Nvfp4Activation* activation = nullptr);
+
 // Writes the NVFP4 activation planes of BF16 x [K, M] into `planes` (rows M, width K,
 // rows_padded = nvfp4_activation_rows(M)), padding rows included.
 void quantize_activation(const Tensor& x, const Nvfp4Activation& planes, cudaStream_t stream);

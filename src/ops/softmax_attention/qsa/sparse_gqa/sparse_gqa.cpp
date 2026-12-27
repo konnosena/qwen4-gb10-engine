@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ninfer/ops/qsa.h"
 #include "core/layout.h"
 #include "ops/common/host/graph_profile.h"
@@ -5,6 +6,7 @@
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
 #include "ops/softmax_attention/qsa/validation.h"
 
+#include <cmath>
 #include <vector>
 
 namespace ninfer::ops {
@@ -166,10 +168,23 @@ OpGraphProfile qsa_sparse_gqa_graph_profile(KvCacheStorage storage, int query_he
 }
 
 namespace {
+SparseGqaQueryTransform query_transform(const QsaDeferredQuery& d) {
+    SparseGqaQueryTransform t{};
+    t.norm             = static_cast<const __nv_bfloat16*>(d.query_norm.data);
+    t.rope             = static_cast<const int*>(d.rope_positions.data);
+    t.rope_axis_stride = d.rope_positions.nb[1] / std::int64_t(sizeof(std::int32_t));
+    t.rope_axes        = int(d.rope_positions.ne[1]);
+    t.epsilon          = d.rms_epsilon;
+    // The frequencies of qsa_prepare.
+    for (int i = 0; i < 32; ++i) t.frequency[i] = std::pow(double(d.rope_theta), -double(i) / 32);
+    return t;
+}
+
 void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatchLayerView& cache,
                 const QsaBatchView& batch, const QsaBlockSelection& selected, ContextBucket bucket,
                 MemoryArena& workspace, Tensor& out, CudaExecutionView execution,
-                const RaggedSequenceView* ragged = nullptr) {
+                const RaggedSequenceView* ragged = nullptr,
+                const QsaDeferredQuery* deferred = nullptr) {
     ContextBucketRange{bucket}.validate(ContextBucket::M1, "qsa_sparse_gqa");
     if (workspace.device() != execution.device()) {
         throw std::invalid_argument("QSA workspace belongs to another device");
@@ -239,10 +254,22 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
         const auto storage = layout.bytes ? workspace.alloc_bytes(layout.bytes, 256) : MemorySpan{};
         const auto scratch = bind_workspace(storage, layout);
         check_scratch(scratch);
+        if (deferred) {
+            v.require(ragged && plan.instance == SparseGqaInstance::BlockUnion && !plan.partial,
+                      "deferred query plan");
+            v.dense(deferred->query_norm, DType::BF16, {256, 1, 1, 1}, 16, "query norm");
+            v.columns(deferred->rope_positions, DType::I32, tokens, deferred->rope_positions.ne[1],
+                      1, "RoPE positions");
+            const auto transform = query_transform(*deferred);
+            launch_sparse_gqa(query, gate, cache, batch, selected, bucket, plan, scratch, out,
+                              execution, nullptr, 0, 0, &transform);
+            return;
+        }
         launch_sparse_gqa(query, gate, cache, batch, selected, bucket, plan, scratch, out,
                           execution);
         return;
     }
+    v.require(!deferred, "deferred query segments");
 
     const auto offsets = ragged->host_cu_seqlens;
     const int cutoff   = sparse_gqa_long_direct_tokens(bucket);
@@ -451,7 +478,7 @@ std::size_t qsa_sparse_gqa_ragged_workspace_capacity_bytes(KvCacheStorage storag
 void qsa_sparse_gqa(const Tensor& query, const Tensor& gate,
                     const ConstPagedKVBatchLayerView& cache, const QsaRaggedBatchView& batch,
                     const QsaBlockSelection& selected, ContextBucket bucket, MemoryArena& workspace,
-                    Tensor& out, CudaExecutionView execution) {
+                    Tensor& out, CudaExecutionView execution, const QsaDeferredQuery* deferred) {
     namespace operand        = common::operand;
     constexpr const char* op = "qsa_sparse_gqa";
     const auto& seq          = batch.ragged;
@@ -463,7 +490,19 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& gate,
     operand::tensor(selected.block_ids, DType::I32, {512, n}, 4, op, "block ids", device);
     operand::tensor(selected.block_counts, DType::I32, {n}, 4, op, "block counts", device);
     const QsaBatchView flat{batch.positions, seq.seq_lengths, batch.table_rows};
-    sparse_gqa(query, gate, cache, flat, selected, bucket, workspace, out, execution, &seq);
+    sparse_gqa(query, gate, cache, flat, selected, bucket, workspace, out, execution, &seq,
+               deferred);
+}
+
+bool qsa_defers_query(KvCacheStorage storage, int query_heads, int kv_heads,
+                      const RaggedSequenceView& ragged, const QsaPrepareParameters& parameters) {
+    // The packed prepare's eight-warp query schedule and the attention's block-union pass (every
+    // kernel of which loads the query through sparse_gqa_prepare_query) both apply.
+    return NINFER_TARGET_SPARK && storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+           query_heads == 16 && kv_heads == 2 && ragged.num_seqs() == 1 &&
+           ragged.total_tokens() >= 512 && parameters.kv.rope_theta >= 1 &&
+           common::operand::aligned(parameters.query_norm.data, 16) &&
+           common::operand::aligned(parameters.index_query_norm.data, 8);
 }
 
 } // namespace ninfer::ops

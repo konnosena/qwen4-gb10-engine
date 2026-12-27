@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/platform.h"
@@ -56,6 +57,18 @@ __host__ __device__ constexpr bool sparse_gqa_union_rows(int tokens) {
     return tokens <= 2 * SparseGqaUnionTile::queries && tokens % SparseGqaUnionTile::queries != 0;
 }
 
+// Deferred query preparation (packed single-segment prefill): when `norm` is set, `query` holds
+// the raw projection and the query loads apply the RMS normalization (offset weights) and the
+// rotary embedding of qsa_prepare, with the same operations, so the result is bit-identical.
+struct SparseGqaQueryTransform {
+    const __nv_bfloat16* norm = nullptr; // BF16 [256]; null: the query is already prepared
+    const int* rope           = nullptr; // I32 [N, A] coordinates of the flat query axis
+    std::int64_t rope_axis_stride = 0;
+    int rope_axes                 = 1;
+    float epsilon                 = 0.F;
+    double frequency[32]{};
+};
+
 struct SparseGqaArguments {
     const __nv_bfloat16 *query, *gate;
     __nv_bfloat16* out;
@@ -70,6 +83,7 @@ struct SparseGqaArguments {
     int min_split_tiles             = 1;
     bool direct_single              = false;
     SparseGqaUnionTile* union_tiles = nullptr;
+    SparseGqaQueryTransform transform{};
 
     __device__ int table_row(std::int64_t q) const { return table_rows[q / tokens]; }
 

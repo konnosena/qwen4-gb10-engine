@@ -179,7 +179,7 @@ HcChainResult launch(Weights w, hc::Operands o, Tensor& x, Tensor* next, MemoryS
         u.z_scales   = scales;
         u.weight     = static_cast<const std::uint8_t*>(up.qdata);
         u.row_scales = static_cast<const Bf*>(up.scales);
-        u.x          = static_cast<Bf*>(x.data) + first * Hc2048::kWidth;
+        u.x          = planes && chain.planes_only ? nullptr : static_cast<Bf*>(x.data) + first * Hc2048::kWidth;
         u.tokens     = count;
         if (planes) {
             u.plane_codes  = planes->codes;

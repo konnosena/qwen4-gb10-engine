@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "serve/operational_log.h"
 #include "product/statistics.h"
 
@@ -271,6 +272,9 @@ OperationalRecord render_request_done(const RequestLogContext& context,
         if (spec.bypass_steps)
             out << (spec.drafted_tokens ? ", bypass " : " bypass ")
                 << product::format_pretty_count(spec.bypass_steps);
+        if (spec.copied_drafted_tokens)
+            out << ", copied " << product::format_pretty_count(spec.copied_accepted_tokens) << '/'
+                << product::format_pretty_count(spec.copied_drafted_tokens);
     }
     if (outcome.stats.thinking.configured_budget) {
         out << " | thinking "

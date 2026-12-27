@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/session/internal.h"
 
 #include <algorithm>
@@ -267,11 +268,19 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& row            = result.rows[b];
         if (batch.decode_ && p.shape.draft_tokens) {
             const auto& output = tx.result->rows[b];
-            auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
-                                     ? &s.speculative_state
-                                     : nullptr;
+            // Copied rounds leave the DFlash2 length feedback untouched.
+            auto* feedback =
+                p.shape.length_policy == SpeculativeLengthPolicy::Adaptive && !tx.copied
+                    ? &s.speculative_state
+                    : nullptr;
+            if (tx.copied) {
+                if (!decision.cancelled && !decision.failed)
+                    s.copy_drafts.observe(output.drafts, output.accepted_drafts);
+                s.speculative.copied_drafted_tokens += output.drafts;
+                s.speculative.copied_accepted_tokens += output.accepted_drafts;
+            }
             const auto proposed =
-                output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2
+                output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2 && !tx.copied
                     ? tx.round->route().head_columns
                     : output.drafts;
             speculative::record_speculative_commit(

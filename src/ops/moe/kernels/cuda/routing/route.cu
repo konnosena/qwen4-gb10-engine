@@ -187,10 +187,17 @@ struct QuantizeSide {
     // The down's first routed_sum slab (prefill::kPassTokens x prefill::kDownGroupRows).
     static constexpr int kHidden = 2048, kSlabTokens = 8192, kSlabRows = 512;
     static constexpr int kFlushK = 256; // K per staged flush: 128 code bytes, 16 scales per token
+    // Scratch: staged codes [kTokens][kFlushK / 8] words, scales [kTokens][kFlushK / 16] bytes,
+    // then the row maxima [kTokens] of finish.
+    static constexpr int kCodeBytes   = full_rows::kTokens * kFlushK / 2;
+    static constexpr int kScaleBytes  = full_rows::kTokens * kFlushK / 16;
+    static constexpr int kSharedBytes = kCodeBytes + kScaleBytes + full_rows::kTokens * 4;
+    __device__ __forceinline__ bool rereads_input() const { return q.fp8_codes != nullptr; }
 
     template <class G>
-    __device__ __forceinline__ void stage(State& state, const unsigned char* tile, int token0,
-                                          int k0, int tokens) const {
+    __device__ __forceinline__ void stage(State& state, const unsigned char* tile,
+                                          unsigned char* scratch, int token0, int k0,
+                                          int tokens) const {
         static_assert(full_rows::kTokens * G::kChunks == full_rows::kThreads && G::kDepth == 32);
         const int tid = threadIdx.x, row = tid / G::kChunks, chunk = tid % G::kChunks;
         const uint4 bits = *reinterpret_cast<const uint4*>(
@@ -206,8 +213,8 @@ struct QuantizeSide {
         }
         maximum       = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, 1));
         state.maximum = fmaxf(state.maximum, maximum);
-        __shared__ alignas(16) std::uint32_t staged_codes[full_rows::kTokens][kFlushK / 8];
-        __shared__ alignas(16) std::uint8_t staged_scales[full_rows::kTokens][kFlushK / 16];
+        auto* staged_codes  = reinterpret_cast<std::uint32_t(*)[kFlushK / 8]>(scratch);
+        auto* staged_scales = reinterpret_cast<std::uint8_t(*)[kFlushK / 16]>(scratch + kCodeBytes);
         const std::uint8_t scale = nvfp4_activation_scale(maximum, q.divisor);
         std::uint32_t codes      = 0;
         if (scale) {
@@ -249,9 +256,10 @@ struct QuantizeSide {
                                       base / 16) = *reinterpret_cast<const uint4*>(staged_scales[tid]);
     }
 
-    __device__ __forceinline__ void finish(State& state, int token0, int tokens) const {
+    __device__ __forceinline__ void finish(State& state, unsigned char* scratch, int token0,
+                                           int tokens) const {
         constexpr int chunks = 4;
-        __shared__ float maxima[full_rows::kTokens];
+        auto* maxima = reinterpret_cast<float*>(scratch + kCodeBytes + kScaleBytes);
         const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
         float maximum = fmaxf(state.maximum, __shfl_xor_sync(0xffffffffu, state.maximum, 2));
         if (tid % chunks == 0) maxima[tid / chunks] = maximum;
@@ -266,8 +274,12 @@ struct QuantizeSide {
         }
         if (!q.fp8_codes) return;
         __syncthreads();
-        // Row-wise FP8 needs the whole-row maximum: re-read this CTA's tokens (L2 resident).
+        // Row-wise FP8 needs the whole-row maximum: re-read this CTA's tokens, which the main
+        // loop kept in L2 (evict_last). This last read demotes them to evict_first, and the FP8
+        // codes, read much later, stream past L2.
         constexpr int per_warp = full_rows::kTokens / (full_rows::kThreads / 32);
+        std::uint64_t last_read;
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(last_read));
         constexpr int vectors = kHidden / 8 / 32; // 16-byte loads per lane and token
 #pragma unroll 1
         for (int j = 0; j < per_warp; j += 2) {
@@ -277,7 +289,12 @@ struct QuantizeSide {
                 const int token = token0 + warp * per_warp + j + h;
                 const __nv_bfloat16* src = x + std::int64_t(min(token, tokens - 1)) * kHidden;
 #pragma unroll
-                for (int i = 0; i < vectors; ++i) bits[h][i] = load_vec<uint4>(src + (lane + 32 * i) * 8);
+                for (int i = 0; i < vectors; ++i)
+                    asm volatile(
+                        "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                        : "=r"(bits[h][i].x), "=r"(bits[h][i].y), "=r"(bits[h][i].z),
+                          "=r"(bits[h][i].w)
+                        : "l"(src + (lane + 32 * i) * 8), "l"(last_read));
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -297,8 +314,9 @@ struct QuantizeSide {
                         packed[p] = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv),
                                                              __NV_SATFINITE, __NV_E4M3);
                     }
-                    *reinterpret_cast<uint2*>(q.fp8_codes + std::int64_t(token) * kHidden +
-                                              (lane + 32 * i) * 8) = *reinterpret_cast<const uint2*>(packed);
+                    __stcs(reinterpret_cast<uint2*>(q.fp8_codes + std::int64_t(token) * kHidden +
+                                                    (lane + 32 * i) * 8),
+                           *reinterpret_cast<const uint2*>(packed));
                 }
             }
         }
@@ -306,9 +324,125 @@ struct QuantizeSide {
 };
 #endif
 
+// Where the router writes the selected routes when it also selects them (select_routes'
+// outputs; fixed_indices is RouterPlan::network_topk).
+struct RouteTargets {
+    int* ids;
+    float* alpha;
+    float* beta;
+    TokenValidity validity;
+    bool fixed_indices;
+};
+
+#if NINFER_TARGET_SPARK
+// Full-rows router epilogue: the CTA's 64 x 257 scores stay in shared memory and each warp
+// selects the routes of eight tokens with select_routes' arithmetic, so the scores never make
+// a DRAM round trip.
+template <class S, bool FixedIndices>
+struct SelectFromTile {
+    static constexpr bool kStaged   = true;
+    static constexpr int kStride    = S::score_rows + 8; // conflict-free 4-lanes-per-token reads
+    static constexpr int kTileBytes = full_rows::kTokens * kStride * int(sizeof(float));
+    static constexpr int kParts     = full_rows::kThreads / full_rows::kTokens; // lanes per token
+    static_assert(kParts == 4 && S::experts % kParts == 0 && S::top_k == 8);
+    RouteTargets out;
+
+    __device__ __forceinline__ void stage2(unsigned char* tile, int local, int row, float v0,
+                                           float v1) const {
+        float* dst = reinterpret_cast<float*>(tile) + local * kStride + row;
+        if (row + 1 < S::control_rows)
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+        else if (row < S::control_rows)
+            dst[0] = v0;
+    }
+
+    // Four adjacent lanes per token: each ranks every fourth expert in registers, then two
+    // merge rounds leave the token's top-k in all four lanes. The ranking (score, then lower
+    // id) and the softmax arithmetic are select_experts', so the routes are bit identical.
+    __device__ __forceinline__ void finish(unsigned char* tile, int token0, int tokens) const {
+        constexpr int K = S::top_k, E = S::experts;
+        const int tid = threadIdx.x, local = tid / kParts, part = tid % kParts;
+        const int token = token0 + local;
+        const float* scores = reinterpret_cast<const float*>(tile) + local * kStride;
+        RankedExpert run[K];
+#pragma unroll
+        for (int r = 0; r < K; ++r) run[r] = {-INFINITY, INT_MAX};
+#pragma unroll 4
+        for (int j = 0; j < E / kParts; ++j) {
+            const int id = j * kParts + part;
+            RankedExpert value{scores[id], id};
+#pragma unroll
+            for (int r = 0; r < K; ++r) {
+                if (better(value, run[r])) {
+                    const auto previous = run[r];
+                    run[r]              = value;
+                    value               = previous;
+                }
+            }
+        }
+#pragma unroll
+        for (int partner = 1; partner < kParts; partner <<= 1) {
+            RankedExpert merged[K];
+#pragma unroll
+            for (int r = 0; r < K; ++r) {
+                const auto mirror = run[K - 1 - r];
+                RankedExpert other{__shfl_xor_sync(0xffffffffu, mirror.score, partner),
+                                   __shfl_xor_sync(0xffffffffu, mirror.id, partner)};
+                merged[r] = better(run[r], other) ? run[r] : other;
+            }
+#pragma unroll
+            for (int stride = K / 2; stride; stride >>= 1) {
+#pragma unroll
+                for (int r = 0; r < K; ++r) {
+                    if ((r & stride) == 0 && !better(merged[r], merged[r | stride])) {
+                        const auto temporary = merged[r];
+                        merged[r]            = merged[r | stride];
+                        merged[r | stride]   = temporary;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < K; ++r) run[r] = merged[r];
+        }
+        if (token >= tokens || part) return;
+        int* ids     = out.ids + std::int64_t(token) * K;
+        float* alpha = out.alpha + std::int64_t(token) * K;
+        if (!out.validity.contains(token)) {
+            *reinterpret_cast<int4*>(ids)       = make_int4(-1, -1, -1, -1);
+            *reinterpret_cast<int4*>(ids + 4)   = make_int4(-1, -1, -1, -1);
+            *reinterpret_cast<float4*>(alpha)     = make_float4(0, 0, 0, 0);
+            *reinterpret_cast<float4*>(alpha + 4) = make_float4(0, 0, 0, 0);
+            out.beta[token] = 0;
+            return;
+        }
+        float numerator[K];
+#pragma unroll
+        for (int r = 0; r < K; ++r) numerator[r] = expf(run[r].score - run[0].score);
+        // warp_reduce_sum's shfl_down order at lane 0 (lanes >= K contribute zeros).
+        const float denominator = ((numerator[0] + numerator[4]) + (numerator[2] + numerator[6])) +
+                                  ((numerator[1] + numerator[5]) + (numerator[3] + numerator[7]));
+        *reinterpret_cast<int4*>(ids)     = make_int4(run[0].id, run[1].id, run[2].id, run[3].id);
+        *reinterpret_cast<int4*>(ids + 4) = make_int4(run[4].id, run[5].id, run[6].id, run[7].id);
+        *reinterpret_cast<float4*>(alpha) =
+            make_float4(numerator[0] / denominator, numerator[1] / denominator,
+                        numerator[2] / denominator, numerator[3] / denominator);
+        *reinterpret_cast<float4*>(alpha + 4) =
+            make_float4(numerator[4] / denominator, numerator[5] / denominator,
+                        numerator[6] / denominator, numerator[7] / denominator);
+        out.beta[token] = common::sigmoid(scores[E]);
+    }
+};
+#endif
+
+struct RouterLaunch {
+    bool quantized = false; // applied RouterInputQuantize
+    bool selected  = false; // wrote RouteTargets
+};
+
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
-bool launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
-                         cudaStream_t stream, const RouterInputQuantize* quantize = nullptr) {
+RouterLaunch launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
+                                 cudaStream_t stream, const RouterInputQuantize* quantize,
+                                 const RouteTargets* targets) {
     using S      = SwiGLUH2048I512E256K8;
     const auto p = bf16_a16_operands(x, control);
     const LinearFloatTileOutput<S::score_rows> out{scores, 0, 0};
@@ -316,7 +450,7 @@ bool launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
         using Tile = Bf16ScheduleInstance<Bf16RowTailSchedule<Bf16A16SlicedKMmaSchedule<16, 8, 8>>,
                                           S::hidden>;
         launch_bf16_a16_sliced_k_mma<Tile>(p, out, LinearIdentityEpilogue{}, stream);
-        return false;
+        return {};
     }
     const auto tma =
         [&]<int Rows, int Tokens, int Depth, int WarpRows, int WarpTokens, int Stages>() {
@@ -331,21 +465,30 @@ bool launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
     if (p.tokens >= 1024 && p.k == S::hidden && p.rows <= 272) {
         using G = full_rows::Geometry<272, 4>;
         const full_rows::ContiguousRows<S::hidden> rows{p.weight, p.rows};
-        const full_rows::FloatScores<S::score_rows> out_scores{scores, p.rows};
-        if (quantize)
-            full_rows::launch<G, S::hidden>(p.x, rows, out_scores, p.tokens, stream,
-                                            QuantizeSide{*quantize, p.x});
+        const auto run = [&](auto epilogue) {
+            if (quantize)
+                full_rows::launch<G, S::hidden>(p.x, rows, epilogue, p.tokens, stream,
+                                                QuantizeSide{*quantize, p.x});
+            else
+                full_rows::launch<G, S::hidden>(p.x, rows, epilogue, p.tokens, stream);
+        };
+        const bool select = targets && p.rows == S::control_rows;
+        if (select && targets->fixed_indices)
+            run(SelectFromTile<S, true>{*targets});
+        else if (select)
+            run(SelectFromTile<S, false>{*targets});
         else
-            full_rows::launch<G, S::hidden>(p.x, rows, out_scores, p.tokens, stream);
+            run(full_rows::FloatScores<S::score_rows>{scores, p.rows});
         CUDA_CHECK(cudaGetLastError());
-        return quantize != nullptr;
+        return {quantize != nullptr, select};
     }
     if (p.tokens <= 512)
         tma.template operator()<32, 32, 64, 16, 16, 3>();
     else
         tma.template operator()<64, 64, 64, 32, 16, 3>();
-    return false;
+    return {};
 #else
+    (void)targets;
     if (p.tokens <= 1024)
         tma.template operator()<64, 32, 128, 32, 16, 3>();
     else if (p.tokens <= 2048)
@@ -354,7 +497,7 @@ bool launch_router_h2048(const Tensor& x, const Weight& control, float* scores,
         tma.template operator()<64, 96, 64, 16, 24, 3>();
     else
         tma.template operator()<48, 160, 64, 16, 40, 3>();
-    return false;
+    return {};
 #endif
 }
 #endif
@@ -378,11 +521,14 @@ bool launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
                         const Tensor& shared, const RouterPlan& plan, const RouteStorage& storage,
                         const MoeExecutionHints& hints, TokenValidity validity,
                         CudaExecutionView execution, const RouterInputQuantize* quantize) {
-    bool quantized = false;
+    bool quantized = false, selected = false;
     const auto* input   = static_cast<const __nv_bfloat16*>(x.data);
     const auto* weights = static_cast<const __nv_bfloat16*>(control.qdata);
     const auto stream   = execution.stream();
     const int tokens    = x.ne[1];
+    auto* ids           = static_cast<int*>(routes.ids.data);
+    auto* alpha         = static_cast<float*>(routes.coefficients.data);
+    auto* beta          = static_cast<float*>(shared.data);
     if (plan.algorithm == RouterAlgorithm::Vector) {
         router_vector<S>
             <<<S::control_rows, 256, 0, stream>>>(input, weights, storage.scores, hints);
@@ -397,7 +543,11 @@ bool launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
         }
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     } else if constexpr (S::hidden == 2048) {
-        quantized = launch_router_h2048(x, control, storage.scores, stream, quantize);
+        const RouteTargets targets{ids, alpha, beta, validity, plan.network_topk};
+        const auto launched = launch_router_h2048(x, control, storage.scores, stream, quantize,
+                                                  plan.count_assignments ? nullptr : &targets);
+        quantized = launched.quantized;
+        selected  = launched.selected;
 #endif
     } else {
         if (plan.mma_rows == 64) {
@@ -417,9 +567,7 @@ bool launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
         }
     }
     CUDA_CHECK(cudaGetLastError());
-    auto* ids   = static_cast<int*>(routes.ids.data);
-    auto* alpha = static_cast<float*>(routes.coefficients.data);
-    auto* beta  = static_cast<float*>(shared.data);
+    if (selected) return quantized;
     if (plan.count_assignments) {
         select_count_routes<S><<<(tokens + 7) / 8, 256, 0, stream>>>(
             storage.scores, ids, alpha, beta, storage.local_ranks, storage.tile_counts, tokens,

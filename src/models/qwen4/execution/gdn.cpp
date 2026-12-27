@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <span>
+#include <array>
 #include "core/device.h"
 #include <vector>
 
@@ -106,6 +108,36 @@ bool run_prefill_v2(const ops::GdnPrefillV2Operands& o, const GdnParameters& p,
         });
 }
 
+// W4A4 input projection whose epilogue writes qkv / z as FP8 E4M3 with one scale per 128
+// channels (codes in the storage of the BF16 buffers), read by the FP8 path of the fused prefill.
+// With `control`, the control panel rides along as BF16 rows and gives g / beta.
+bool run_prefill_v2_fp8(const Tensor& input, const ops::Nvfp4Activation* planes, bool control,
+                        ops::GdnPrefillV2Operands o, const GdnParameters& p,
+                        const workspace::GdnBuffers& b, std::int32_t m, Tensor& output,
+                        MemoryArena& arena, CudaExecutionView cuda) {
+    namespace nvfp4     = ops::detail::dense_nvfp4;
+    auto scope          = arena.scope();
+    const auto qkv_rows = b.qkv.ne[0], z_rows = b.z.ne[0];
+    auto scales         = arena.alloc(DType::FP32, {(qkv_rows + z_rows) / 128, m});
+    auto* qkv_scale     = static_cast<float*>(scales.data);
+    auto* z_scale       = qkv_scale + std::size_t(qkv_rows / 128) * m;
+    constexpr int panel = nvfp4::kPanelRows;
+    const auto rows     = control ? arena.alloc(DType::BF16, {panel, m}) : Tensor{};
+    const std::array outputs{nvfp4::SegmentOutput{b.qkv.data, qkv_scale, qkv_rows},
+                             nvfp4::SegmentOutput{b.z.data, z_scale, z_rows},
+                             nvfp4::SegmentOutput{rows.data, nullptr, panel}};
+    {
+        auto scratch = arena.scope();
+        nvfp4::project_fp8(input, control ? *p.prefill_input_control : *p.prefill_input,
+                           std::span(outputs).first(control ? 3 : 2), arena, cuda.stream(),
+                           planes);
+    }
+    if (control) ops::gdn_control_from_rows(rows, p.a_log, p.dt_bias, {b.g, b.beta}, cuda);
+    o.qkv_scale = qkv_scale;
+    o.z_scale   = z_scale;
+    return run_prefill_v2(o, p, b, m, output, arena, cuda);
+}
+
 // Decode and verify: the dense NVFP4 panels (W4A16) while M fits its range, else the FP8 parent.
 void input_conv_control(const GdnParameters& p, std::int32_t m, const Tensor& x,
                         const Tensor& conv, ConstStateFieldView source,
@@ -139,22 +171,38 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
                                ? ops::GatedRmsNormGate::Sigmoid
                                : ops::GatedRmsNormGate::SiLU;
     if (sequence || packed) {
-        {
+        // Long chunks: the W4A4 input projection also emits the control rows (a, b).
+        const bool control_rows = p.prefill_input_control && m >= dense_nvfp4::min_tokens();
+        if (!control_rows) {
             auto scratch = arena.scope();
             ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {b.g, b.beta}, arena, cuda);
-        }
-        {
-            auto scratch = arena.scope();
-            const std::array outputs{b.qkv, b.z};
-            if (p.prefill_input && m >= dense_nvfp4::min_tokens())
-                ops::detail::dense_nvfp4::project(input, *p.prefill_input, outputs, arena,
-                                                  cuda.stream(), input_planes);
-            else
-                ops::linear_split(input, p.input, outputs, arena, cuda);
         }
         ops::GdnPrefillV2Operands fused{};
         const bool fused_ok = prefill_v2_operands(c, p, b, batch, states, layer, sequence, packed,
                                                   epsilon, m, fused);
+        const bool w4a4     = p.prefill_input && m >= dense_nvfp4::min_tokens();
+        if (w4a4 && fused_ok &&
+            run_prefill_v2_fp8(input, input_planes, control_rows, fused, p, b, m, output, arena,
+                               cuda))
+            return;
+        {
+            auto scratch = arena.scope();
+            if (control_rows) {
+                constexpr int panel = ops::detail::dense_nvfp4::kPanelRows;
+                const auto rows     = arena.alloc(DType::BF16, {panel, m});
+                const std::array outputs{b.qkv, b.z, rows};
+                ops::detail::dense_nvfp4::project(input, *p.prefill_input_control, outputs, arena,
+                                                  cuda.stream(), input_planes);
+                ops::gdn_control_from_rows(rows, p.a_log, p.dt_bias, {b.g, b.beta}, cuda);
+            } else {
+                const std::array outputs{b.qkv, b.z};
+                if (w4a4)
+                    ops::detail::dense_nvfp4::project(input, *p.prefill_input, outputs, arena,
+                                                      cuda.stream(), input_planes);
+                else
+                    ops::linear_split(input, p.input, outputs, arena, cuda);
+            }
+        }
         if (fused_ok && run_prefill_v2(fused, p, b, m, output, arena, cuda)) return;
 
         auto q         = b.query.view({kw, m});

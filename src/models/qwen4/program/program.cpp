@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 #include "core/startup.h"
 
@@ -20,6 +21,12 @@ void check_table(context::TableRow row, std::uint32_t pool, const QsaCache& cach
         row.index >= static_cast<std::uint32_t>(cache.tables().row_count()))
         throw std::invalid_argument("Qwen4 table row exceeds its local pool");
 }
+std::size_t copied_draft_bytes(const execution::Parameters& p, const ExecutionShape& shape) {
+    if (!p.draft || shape.speculative != SpeculativeBackend::DFlash2) return 0;
+    const std::size_t k     = p.profile->config.draft->dflash2->selector_top_k;
+    const std::size_t cells = std::size_t(shape.max_concurrency) * shape.verify_drafts();
+    return cells * (2 + 2 * k) * sizeof(std::int32_t);
+}
 } // namespace
 
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan plan,
@@ -27,7 +34,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                                  ParallelBinding binding)
     : parameters(p), device(d), cuda(d.execution_view()),
       resources(p, std::move(plan), d, observer), ple_driver(p, resources, d), draft_copied(d),
-      draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
+      draft_output(resources.plan.pinned_draft_bytes),
+      copied_drafts(copied_draft_bytes(p, resources.plan.shape)), shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
       bindings(shape.max_concurrency), mtp_rows(shape.max_concurrency) {
     if (binding.group) parallel.emplace(binding);

@@ -60,10 +60,13 @@ void QsaRun::prepare() {
                                            buffers_.value.view({d, kh, t, b}), index_query,
                                            buffers_.index_key.view({ik, t, b})};
     if (packed_) {
-        auto scratch = arena_.scope();
+        auto scratch    = arena_.scope();
+        deferred_query_ = ops::qsa_defers_query(cache_.main.storage, int(qh), int(kh),
+                                                packed_->ragged, parameters_.prepare);
         ops::qsa_prepare_update(
             projected, parameters_.prepare, {packed_->ragged, batch_.positions, batch_.table_rows},
-            batch_.rope_positions, before_, cache_, *after_, query, index_query, arena_, cuda_);
+            batch_.rope_positions, before_, cache_, *after_, query, index_query, arena_, cuda_,
+            deferred_query_);
         return;
     }
     const ops::QsaBatchView metadata{batch_.positions, batch_.valid_columns, batch_.table_rows};
@@ -150,6 +153,12 @@ void QsaReadout::execute(ops::ContextBucket bucket, MemoryArena& arena,
 void QsaRun::finish() {
     const auto m = batch_.tokens * batch_.batch;
     auto x       = buffers_.output.view({dimension(config_.query_width()), m});
+    if (parameters_.prefill_output && m >= dense_nvfp4::min_tokens()) {
+        const std::array outputs{output_};
+        ops::detail::dense_nvfp4::project(x, *parameters_.prefill_output, outputs, arena_,
+                                          cuda_.stream());
+        return;
+    }
     ops::linear(x, parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
 }
 
@@ -167,8 +176,12 @@ void QsaRun::execute(const QsaSubmit& submit) {
         }
         {
             auto scratch = arena_.scope();
+            const ops::QsaDeferredQuery deferred{parameters_.prepare.query_norm,
+                                                 batch_.rope_positions,
+                                                 parameters_.prepare.kv.rms_epsilon,
+                                                 parameters_.prepare.kv.rope_theta};
             ops::qsa_sparse_gqa(call.query, call.gate, call.cache, batch, selected, bucket, arena_,
-                                output, cuda_);
+                                output, cuda_, deferred_query_ ? &deferred : nullptr);
         }
     } else if (submit) {
         const auto pages =

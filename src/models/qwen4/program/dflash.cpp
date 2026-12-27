@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 
 #include "core/nvtx.h"
@@ -6,6 +7,7 @@
 #include "ninfer/ops/sequence.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <numeric>
 #include <ranges>
 
@@ -55,9 +57,70 @@ void RankProgramImpl::prepare_verify_ids(const execution::BatchView& batch, int 
         device_tensor(io.speculative->extents).slice(0, 0, batch.batch), ids, cuda);
 }
 
+void RankProgramImpl::prepare_copied_drafts() {
+    auto& f          = *compute;
+    const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
+    const auto width = work.speculative->verify_width;
+    const auto steps = dimension(work.speculative->head_columns);
+    const auto batch = dimension(f.physical.rows);
+    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, width, f.physical.rows, true)) return;
+    f.verify = VerifyRound{width, work.draft_extents};
+    f.tokens = width;
+    prepare_main_inputs(f.rows, width);
+    const auto& io = resources.buffers();
+    const auto& d  = *io.dflash;
+    std::fill_n(static_cast<std::int32_t*>(host_tensor(d.valid_columns).data), batch, 0);
+    std::fill_n(static_cast<std::int32_t*>(host_tensor(d.proposal_rows).data), batch, 0);
+    install_decode(batch);
+
+    // Each copied draft is a one-point proposal law: its token with probability one.
+    const auto k     = std::size_t(parameters.profile->config.draft->dflash2->selector_top_k);
+    const auto cells = std::size_t(steps) * batch;
+    auto* ids        = static_cast<std::int32_t*>(copied_drafts.data());
+    auto* confidence = reinterpret_cast<float*>(ids + cells);
+    auto* candidates = reinterpret_cast<std::int32_t*>(confidence + cells);
+    auto* laws       = reinterpret_cast<float*>(candidates + cells * k);
+    if (reinterpret_cast<std::byte*>(laws + cells * k) >
+        static_cast<std::byte*>(copied_drafts.data()) + copied_drafts.size())
+        throw std::logic_error("Qwen4 copied drafts exceed their staging");
+    std::size_t next = 0;
+    for (int b = 0; b < batch; ++b) {
+        const auto extent = b < int(f.rows.size()) ? work.draft_extents[b] : 0U;
+        for (int j = 0; j < steps; ++j) {
+            const auto cell    = std::size_t(b) * steps + j;
+            const bool drafted = std::uint32_t(j) < extent;
+            const auto token   = drafted ? work.copied.at(next++) : 0;
+            ids[cell]          = token;
+            confidence[cell]   = drafted ? 1.0F : 0.0F;
+            std::fill_n(candidates + cell * k, k, token);
+            std::fill_n(laws + cell * k, k, 0.0F);
+            laws[cell * k] = drafted ? 1.0F : 0.0F;
+        }
+    }
+    if (next != work.copied.size()) throw std::logic_error("Qwen4 copied drafts differ");
+    const auto upload = [&](const Tensor& destination, const void* source) {
+        copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
+                         {source, destination.bytes(), Device::cpu(), true}, cuda);
+    };
+    const auto drafts = draft_proposals(batch, steps);
+    upload(drafts, ids);
+    upload(packed_tensor(*io.draft_confidences, {steps, batch}), confidence);
+    upload(packed_tensor(d.candidate_ids, {int(k), steps, batch}), candidates);
+    upload(packed_tensor(d.proposal_q, {int(k), steps, batch}), laws);
+    ple_driver.append_block(f.ple, drafts, work.draft_extents);
+    prepare_verify_ids(f.batch, steps);
+    ple_driver.lookup(f.batch, nullptr);
+    ple_driver.seal(f.ple, work.draft_extents);
+    prepare_main();
+}
+
 void RankProgramImpl::prepare_dflash() {
     auto& f          = *compute;
     const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
+    if (!work.copied.empty()) {
+        prepare_copied_drafts();
+        return;
+    }
     const auto width = work.speculative->verify_width;
     const auto steps = dimension(work.speculative->head_columns);
     const auto batch = dimension(f.physical.rows);

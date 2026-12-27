@@ -14,6 +14,8 @@ Other GPUs, other models and multi-node setups are out of scope for this reposit
   GatedDeltaNet state and CUDA graphs.
 - Speculative decoding with a DFlash2 drafter (3 draft tokens, adjusted per request). A drafter tuned
   for Japanese with a 64K proposal vocabulary is published separately (see [Models](#models)).
+- Copy-based drafts: when the newest tokens repeat an earlier part of the prompt or the output, the
+  tokens that followed are proposed as drafts (up to 15 per step). Always on; no setting.
 
 No prebuilt Docker image is distributed. Build the image yourself with `deploy/dgx-spark/build_image.sh`.
 
@@ -111,8 +113,8 @@ edit it and start with `CONFIG=/path/to/qwen4-spark.toml`. See
 | `server.host` / `port` | `127.0.0.1` / 8101 | Use `0.0.0.0` to accept LAN clients |
 | `server.api_key` | unset | When set, Bearer authentication is required |
 
-With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.79 million tokens:
-22 full 262,144-token contexts, or about 180K tokens per request with 32
+With `engine.memory_headroom = "10GiB"` the shared KV capacity is about 5.76 million tokens:
+21 full 262,144-token contexts, or about 180K tokens per request with 32
 concurrent requests.
 
 ## Performance
@@ -124,9 +126,9 @@ Prefill, one request, cold cache, prefill chunk 32768:
 
 | Prompt | Baseline tok/s | This engine tok/s | Speedup | TTFT |
 |---|---:|---:|---:|---:|
-| 8K | 8,274 | 15,292 | 1.85x | 0.60 s |
-| 32K | 8,253 | 16,623 | 2.01x | 1.87 s |
-| 128K | 7,706 | 16,544 | 2.15x | 7.45 s |
+| 8K | 8,274 | 16,537 | 2.00x | 0.55 s |
+| 32K | 8,253 | 18,501 | 2.24x | 1.68 s |
+| 128K | 7,706 | 18,340 | 2.38x | 6.72 s |
 
 Decode, total throughput in steady state, Japanese prompts, temperature 1, 1,024 generated tokens per
 request:
@@ -134,17 +136,27 @@ request:
 | Concurrent requests | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
 | Baseline tok/s | 91.2 | 136.6 | 201.6 | 286.5 | 390.0 | 543.5 |
-| This engine tok/s | 108.7 | 171.9 | 253.8 | 349.2 | 469.3 | 690.6 |
-| Speedup | 1.19x | 1.26x | 1.26x | 1.22x | 1.20x | 1.27x |
+| This engine tok/s | 113.3 | 164.7 | 235.6 | 339.1 | 477.4 | 685.8 |
+| Speedup | 1.24x | 1.21x | 1.17x | 1.18x | 1.22x | 1.26x |
+
+Copy-based drafts, one request, temperature 1:
+
+| Task | Without copying tok/s | With copying tok/s |
+|---|---:|---:|
+| Code editing | 154 | 211 |
+| JSON editing | 171 | about 300 |
+
+Japanese prose runs at the same speed. Copied drafts are verified with the same speculative sampling,
+so the output distribution does not change.
 
 ## Quality
 
-The NLL on Japanese and English text differs from the baseline configuration by −0.09% (mean of
+The NLL on Japanese and English text differs from the baseline configuration by −0.17% (mean of
 two runs). The lower-precision paths (NVFP4 prefill projections, BF16 recurrent state, pooled
 sparse-attention selection) are included in this measurement. A 69K-token needle test passes.
 
-The drafter only proposes tokens. Every proposal is verified by the target model with
-distribution-preserving speculative sampling, so the drafter changes speed, not the output
+The drafter and the copy-based drafts only propose tokens. Every proposal is verified by the target
+model with distribution-preserving speculative sampling, so they change speed, not the output
 distribution.
 
 ## License
@@ -162,6 +174,8 @@ DGX Spark (GB10、`sm_121a`) 1 台で Qwen4-35B-A3B を動かすための推論�
 - 投機デコードには DFlash2 の drafter を使います。日本語向けに追加学習し、提案語彙を 64K に絞った
   drafter を Hugging Face の `konnosena/qwen4-35b-a3b-ja-dflash2-drafter` で公開しています。
   提案は本体のモデルが分布を保つ方式で検証するので、drafter によって出力の分布は変わりません。
+- 直前の token 列がプロンプトや出力の前の部分と一致したときは、その続きを複写して下書きにします。
+  コードや JSON の編集が速くなります。複写した下書きも同じ方式で検証するので、出力の分布は変わりません。
 - 公式の Docker イメージは配布しません。`deploy/dgx-spark/build_image.sh` で各自ビルドしてください。
 - 手順は、上の「Models」(モデルの準備)、「Build」、「Run」の順に進めます。
 - 性能と品質は「Performance」と「Quality」の表を見てください。

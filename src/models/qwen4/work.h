@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "models/common/token_input.h"
@@ -78,6 +79,9 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    // Drafts copied from the request text, row after row, in place of the DFlash2 proposal.
+    // Copied rounds verify eagerly, up to the verify draft capacity per row.
+    std::vector<TokenId> copied;
 };
 
 struct ResidencyBinding {

@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/internal.h"
 #include "core/nvtx.h"
 
@@ -26,8 +27,10 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
         const auto& geometry = proposal ? proposal->speculative : forward->speculative;
         if (geometry) {
             // The frozen target can be wider than the largest row extent in this round.
-            f.graph_route.emplace(f.physical, geometry->verify_width, geometry->mtp_steps,
-                                  geometry->head_columns, geometry->graph_entry);
+            // Copied rounds have no Graph entry and verify eagerly.
+            if (geometry->graph_entry)
+                f.graph_route.emplace(f.physical, geometry->verify_width, geometry->mtp_steps,
+                                      geometry->head_columns, geometry->graph_entry);
         } else {
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical, shape.speculative, 0);
@@ -107,20 +110,21 @@ void RankProgramImpl::advance_compute() {
             if (f.graph) {
                 if (f.graph->poll() != TargetProgress::Complete) return;
             } else {
-                if (!advance_layers(parameters.text.layers.size())) return;
-                Tensor logits;
-                const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                if (f.verify || (forward && forward->sample == SampleKind::NextToken))
-                    logits = packed_tensor(*resources.buffers().logits,
-                                           {dimension(parameters.profile->local.vocabulary),
-                                            static_cast<int>(f.tokens),
-                                            static_cast<int>(f.sequence ? 1 : f.physical.rows)});
+                const auto* forward     = std::get_if<ForwardWork>(&f.request.work.operation);
                 const std::int32_t last = dimension(f.tokens) - 1;
                 std::span<const std::int32_t> columns;
                 if (f.packed)
                     columns = f.packed->sample_columns;
                 else if (f.sequence && forward)
                     columns = {&last, 1};
+                f.run->sample_columns(columns);
+                if (!advance_layers(parameters.text.layers.size())) return;
+                Tensor logits;
+                if (f.verify || (forward && forward->sample == SampleKind::NextToken))
+                    logits = packed_tensor(*resources.buffers().logits,
+                                           {dimension(parameters.profile->local.vocabulary),
+                                            static_cast<int>(f.tokens),
+                                            static_cast<int>(f.sequence ? 1 : f.physical.rows)});
                 f.run->finish(f.sample, logits, columns);
             }
             f.phase = ComputePhase::AfterMain;

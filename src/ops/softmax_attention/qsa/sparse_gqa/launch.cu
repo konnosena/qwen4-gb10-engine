@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
 #include "ops/common/host/operands.h"
 
@@ -13,7 +14,8 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,
                        const QsaBlockSelection& selected, ContextBucket bucket, SparseGqaPlan plan,
                        const SparseGqaWorkspace& scratch, Tensor& out, CudaExecutionView execution,
-                       const Tensor* token_to_seq, std::int64_t window_begin, int window_queries) {
+                       const Tensor* token_to_seq, std::int64_t window_begin, int window_queries,
+                       const SparseGqaQueryTransform* transform) {
     const auto i32  = [](const Tensor& t) { return static_cast<const int*>(t.data); };
     const auto page = [](const ConstPagedPlaneView& t) {
         return SparseGqaPage{static_cast<const std::uint8_t*>(t.data()),
@@ -45,6 +47,7 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
     a.union_tiles      = static_cast<SparseGqaUnionTile*>(scratch.union_tiles.data);
     a.min_split_tiles  = plan.min_split_tiles;
     a.direct_single    = plan.direct_single;
+    if (transform) a.transform = *transform;
     const auto aligned = [](const ConstPagedPlaneView& t) {
         return common::operand::aligned(t.data(), 16) && t.row_stride_bytes() % 16 == 0 &&
                t.head_stride_bytes() % 16 == 0 && t.plane.tensor.region.alignment % 16 == 0;

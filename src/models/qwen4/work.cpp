@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/work.h"
 #include "models/common/context/wire.h"
 #include "runtime/executor/protocol.h"
@@ -136,14 +137,14 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
     const auto payload = [&](std::size_t rows, std::size_t span, std::size_t token_bytes) {
         return header + actions(rows, span) + 136 + rows * (206 + token_bytes);
     };
-    const std::size_t width = shape.draft_tokens + 1;
+    const std::size_t width = shape.verify_drafts() + 1;
     // Presence, target width, proposal geometry, path and optional graph entry.
     constexpr std::size_t route_bytes = 1 + 4 + 4 + 4 + 1 + 1 + 4;
     const auto work =
         std::max({payload(1, chunk, 20 * chunk),
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
                       batch * 210 + 20 * chunk,
-                  payload(batch, width, 16) + route_bytes,
+                  payload(batch, width, 16 + 4 * width) + route_bytes,
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
@@ -158,7 +159,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
             commit,
             context_rows + actions_storage,
             context_rows + rank_count * actions_storage,
-            9 + batch * (33 + 4 * width + 4 * shape.draft_tokens)};
+            9 + batch * (33 + 4 * width + 4 * shape.verify_drafts())};
 }
 
 void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
@@ -184,6 +185,7 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             throw std::invalid_argument("Qwen4 speculative route does not match decode work");
         if (geometry) {
             const auto* proposal = std::get_if<SpeculativeWork>(&work.operation);
+            const bool copied    = proposal && !proposal->copied.empty();
             const auto& g        = *geometry;
             const auto depth     = proposal && !proposal->draft_extents.empty()
                                        ? *std::max_element(proposal->draft_extents.begin(),
@@ -194,17 +196,22 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                                                 g.mtp_steps,
                                                 g.head_columns,
                                                 g.graph_entry};
-            route.validate(shape.speculative, shape.draft_tokens);
+            route.validate(shape.speculative,
+                           copied ? shape.verify_drafts() : shape.draft_tokens);
             const auto target = described.scheduled_positions;
+            // Copied rounds verify eagerly, also beside prepared Graph routes.
+            const bool path_valid =
+                copied ? !route.graph_entry && g.path == ExecutionPath::Eager
+                       : shape.cuda_graph == route.graph_entry.has_value() &&
+                             (shape.cuda_graph ? (g.path == ExecutionPath::Graph ||
+                                                  g.path == ExecutionPath::Mixed)
+                                               : g.path == ExecutionPath::Eager);
             if ((proposal != nullptr) != (depth != 0) || !route.covers(shape.speculative, depth) ||
                 route.shape != expected || g.valid_target_tokens != target ||
                 g.owner_target_tokens.size() != 1 || g.owner_target_tokens.front() != target ||
-                shape.cuda_graph != route.graph_entry.has_value() ||
-                (shape.cuda_graph
-                     ? (g.path != ExecutionPath::Graph && g.path != ExecutionPath::Mixed)
-                     : g.path != ExecutionPath::Eager))
+                !path_valid)
                 throw std::invalid_argument("invalid Qwen4 speculative decode geometry");
-            if (shape.cuda_graph) {
+            if (shape.cuda_graph && !copied) {
                 if (!decode_routes) throw std::logic_error("Qwen4 Graph directory is missing");
                 const auto ready = decode_routes->at(expected);
                 if (std::ranges::find(ready, route) == ready.end())
@@ -348,21 +355,30 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                 if (shape.purpose != EnginePurpose::Generation || !shape.draft_tokens ||
                     operation.draft_extents.size() != rows.size())
                     throw std::invalid_argument("Qwen4 speculative work is unavailable");
-                bool any = false;
+                bool any          = false;
+                const bool copied = !operation.copied.empty();
+                const auto limit  = copied ? shape.verify_drafts() : shape.draft_tokens;
+                std::size_t drafts = 0;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
                     const auto extent = operation.draft_extents[i];
                     const auto frontier = rows[i].main_frontier;
                     const auto room =
                         frontier < shape.max_context ? shape.max_context - frontier - 1 : 0U;
                     if (rows[i].ids.size() != 1 || (extent && mtp && !frontier) ||
-                        extent > std::min(room, shape.draft_tokens) ||
-                        (extent && shape.speculative == SpeculativeBackend::DFlash2 &&
-                         shape.draft_tokens > room))
+                        extent > std::min(room, limit) ||
+                        (extent && !copied && shape.speculative == SpeculativeBackend::DFlash2 &&
+                         shape.draft_tokens > room) ||
+                        (copied && rows[i].constrained))
                         throw std::invalid_argument("invalid Qwen4 speculative input extent");
                     any |= extent != 0;
+                    drafts += extent;
                 }
                 if (!any)
                     throw std::invalid_argument("Qwen4 speculative work has no draft positions");
+                if (copied && (shape.speculative != SpeculativeBackend::DFlash2 ||
+                               operation.copied.size() != drafts))
+                    throw std::invalid_argument("Qwen4 copied drafts differ from their extents");
+                tokens(operation.copied, vocabulary);
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||
                     operation.row.ids.size() > shape.prefill_chunk ||

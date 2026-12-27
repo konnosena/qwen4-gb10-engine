@@ -11,6 +11,8 @@
 #include "models/common/moe/schedule.h"
 #include "models/common/parallel_execution.h"
 
+#include <vector>
+
 namespace ninfer::models::qwen4::execution {
 
 struct TextExecution {
@@ -43,6 +45,9 @@ public:
     void gpu_moe(const moe::GpuCall&);
     void combine(std::uint32_t layer);
     void finish(Tensor sample, Tensor logits = {}, std::span<const std::int32_t> columns = {});
+    // The columns finish will sample (negative entries sample nothing). Set before the last
+    // layer of a prefill, it lets that layer's FFN side run on these columns only.
+    void sample_columns(std::span<const std::int32_t> columns);
 
     [[nodiscard]] Tensor& block_output() { return roots_.output; }
 
@@ -52,14 +57,20 @@ private:
     void mix(const HcParameters&, Tensor& injection);
     // chained: the next reader of the residual is another combine_mix of this run.
     // consumer: the NVFP4 input projection that will read the output, which then also gets its
-    // activation planes when the combine can write them.
+    // activation planes when the combine can write them; planes_only: nothing else reads the
+    // BF16 output then, so it is not written.
     void combine_mix(const Tensor& output, const Tensor& previous_injection,
                      const HcParameters& next, Tensor& next_injection, bool chained,
-                     const ops::detail::dense_nvfp4::PanelWeight* consumer = nullptr);
+                     const ops::detail::dense_nvfp4::PanelWeight* consumer = nullptr,
+                     bool planes_only = false);
     [[nodiscard]] const ops::detail::dense_nvfp4::PanelWeight* planes_consumer(
         std::uint32_t layer) const;
+    // True when the layer reads its BF16 block input besides the NVFP4 planes.
+    [[nodiscard]] bool reads_block_input(std::uint32_t layer) const;
     [[nodiscard]] const ops::Nvfp4Activation* input_planes() const;
     [[nodiscard]] Tensor reduce_output();
+    [[nodiscard]] ops::MoeTokenValidity ffn_validity() const;
+    void compact_tail();
     const Parameters& parameters_;
     TextExecution execution_;
     BatchView batch_;
@@ -74,6 +85,9 @@ private:
     bool residual_packed_ = false;
     ops::Nvfp4Activation planes_{}; // over roots_.planes
     bool planes_written_ = false;   // planes_ hold the current roots_.input
+    std::vector<std::int32_t> sample_columns_;
+    // After compact_tail: the original column of each remaining column of the activations.
+    std::vector<std::int32_t> tail_columns_;
 };
 
 void project_head(const Tensor& sample, const LinearParameters&, Tensor& logits, MemoryArena&,

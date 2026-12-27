@@ -57,6 +57,8 @@ __global__ __launch_bounds__(Warps * 32) void stage_down_direct(Fp8A16Operands a
     };
 #pragma unroll
     for (int i = 0; i < Depth; ++i) load_weight(i, i);
+    // The weights do not depend on the producer; the activations do.
+    pdl::wait_for_dependencies();
 
     const Bf* x_lane[TokenMmas];
     bool x_live[TokenMmas];

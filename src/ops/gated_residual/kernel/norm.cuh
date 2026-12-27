@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 #include "ops/gated_residual/kernel/combine.cuh"
 #include "ops/gated_residual/kernel/norm_word.cuh"
@@ -51,7 +52,7 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
 // A stream/column belongs to one CTA. Vector slots stay in registers across
 // reduction; tail slots contribute zero and never touch another row.
 template <int Width, Form Kind, int Block, bool StreamingInput, int Rows = 1>
-__launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, std::int64_t first) {
+__device__ __forceinline__ void norm_vector_rows(Operands o, std::int64_t first) {
     constexpr int kVectors = Width / 8, kWarps = Block / common::kWarpSize;
     constexpr int kSlots = (kVectors + Block - 1) / Block;
     static_assert(Width % 8 == 0 && Block % common::kWarpSize == 0);
@@ -120,5 +121,10 @@ __launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, st
                 common::load_vec<uint4>(&normalized);
         }
     }
+}
+
+template <int Width, Form Kind, int Block, bool StreamingInput, int Rows = 1>
+__launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, std::int64_t first) {
+    norm_vector_rows<Width, Kind, Block, StreamingInput, Rows>(o, first);
 }
 } // namespace ninfer::ops::detail::hc

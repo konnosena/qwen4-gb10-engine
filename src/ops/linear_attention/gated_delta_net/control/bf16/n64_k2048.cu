@@ -123,4 +123,54 @@ bool launch_norm_n64_k2048(const Inputs& in, const Norm& norm, GdnControlOutputs
     }
     throw std::logic_error("gdn_control: invalid normalized column capacity");
 }
+
+namespace {
+// One thread per (token, eight control rows): ControlEpilogue on BF16 projection rows.
+__global__ void __launch_bounds__(256)
+    control_from_rows_kernel(const __nv_bfloat16* __restrict__ rows, int stride,
+                             const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                             float* __restrict__ g, float* __restrict__ beta, int columns) {
+    const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int token = index / 8, first = index % 8 * 8;
+    if (token >= columns) return;
+    const uint4 bits = *reinterpret_cast<const uint4*>(rows + std::int64_t(token) * stride + first);
+    const std::uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+    float out[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float v = __uint_as_float(i % 2 ? words[i / 2] & 0xFFFF0000U : words[i / 2] << 16);
+        const int row = first + i;
+        out[i] = row < 32 ? -expf(a_log[row]) * common::softplus(v + dt_bias[row])
+                          : common::sigmoid(v);
+    }
+    float* dst = first < 32 ? g + token * 32 + first : beta + token * 32 + first - 32;
+    reinterpret_cast<float4*>(dst)[0] = make_float4(out[0], out[1], out[2], out[3]);
+    reinterpret_cast<float4*>(dst)[1] = make_float4(out[4], out[5], out[6], out[7]);
+}
+} // namespace
 } // namespace ninfer::ops::detail::gdn_control
+
+namespace ninfer::ops {
+void gdn_control_from_rows(const Tensor& rows, const Tensor& a_log, const Tensor& dt_bias,
+                           GdnControlOutputs out, CudaExecutionView execution) {
+    const int columns = rows.ne[1];
+    if (rows.dtype != DType::BF16 || rows.ne[0] < 64 || !rows.is_contiguous() ||
+        a_log.dtype != DType::FP32 || dt_bias.dtype != DType::FP32 ||
+        out.g.dtype != DType::FP32 || out.beta.dtype != DType::FP32 || out.g.ne[0] != 32 ||
+        out.beta.ne[0] != 32 || out.g.ne[1] != columns || out.beta.ne[1] != columns ||
+        a_log.ne[0] < 32 || dt_bias.ne[0] < 32)
+        throw std::invalid_argument("gdn_control_from_rows: invalid operands");
+    if (columns <= 0) return;
+    if (rows.ne[0] % 8 || reinterpret_cast<std::uintptr_t>(rows.data) % 16 ||
+        reinterpret_cast<std::uintptr_t>(out.g.data) % 16 ||
+        reinterpret_cast<std::uintptr_t>(out.beta.data) % 16)
+        throw std::invalid_argument("gdn_control_from_rows: misaligned operands");
+    const std::int64_t threads = std::int64_t(columns) * 8;
+    detail::gdn_control::control_from_rows_kernel<<<static_cast<unsigned>((threads + 255) / 256),
+                                                    256, 0, execution.stream()>>>(
+        static_cast<const __nv_bfloat16*>(rows.data), rows.ne[0],
+        static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data),
+        static_cast<float*>(out.g.data), static_cast<float*>(out.beta.data), columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+} // namespace ninfer::ops

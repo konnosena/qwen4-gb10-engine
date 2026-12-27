@@ -44,7 +44,10 @@ inline constexpr int kLimit = 1664;
 struct Shared {
     union {
         alignas(16) unsigned char kv[kStages][2][kKeys * 256]; // [stage][K|V][row*256 swizzled]
-        alignas(16) unsigned short queries[8 * 8 * 256];       // prologue only
+        struct {                                               // prologue only
+            alignas(16) unsigned short queries[8 * 8 * 256];
+            float2 rotary[8][32]; // deferred query transform: coefficients per query
+        } prologue;
     };
     alignas(16) unsigned char scales[kStages][2][kKeys * 2]; // UE8M0 [stage][K|V][row*2 + group]
     unsigned mask[kStages][kKeys / 4];                       // membership per four-token block
@@ -92,7 +95,7 @@ __launch_bounds__(kThreads, 2) __global__
     const int group = int(gridDim.x) - 1 - int(blockIdx.x), head = blockIdx.z;
     const auto& tile = a.union_tiles[group];
     const int count  = tile.count;
-    if (count < 0) return; // dense, fallback and split tiles are handled by the other passes
+    if (count < 0) return; // fallback and split tiles are handled by the other passes
     const int offset      = a.union_start(group);
     const auto first      = a.begin + offset;
     const int packed      = min(8, a.union_rows() ? a.tokens - offset % a.tokens : queries - offset);
@@ -165,7 +168,55 @@ __launch_bounds__(kThreads, 2) __global__
 #pragma unroll
     for (int t = 0; t < 4; ++t) issue_desc(t, t);
     common::cp_commit();
-    sparse_gqa_prepare_query<Storage, kWarps, 8, 8>(a, first, last, head, s.queries, active);
+    if (a.transform.norm) {
+        // Deferred query transform. The raw head rows (query row / 8, head row % 8) land in their
+        // own 512-byte slots of the query tile by cp.async, all at once, while the rotary
+        // coefficients are evaluated; each warp then transforms rows warp + 4k in place.
+        const auto live = [&](int local) {
+            return local < packed && first + local < last && ((active >> local) & 1u);
+        };
+        for (int c = tid; c < 8 * 8 * 32; c += kThreads) {
+            const int row = c / 32, chunk = c % 32, local = row / 8;
+            const bool any = live(local);
+            common::cp_async_zfill<16, Cache::cg>(
+                s.prologue.queries + row * 256 + chunk * 8,
+                any ? a.query + ((first + local) * a.query_heads + head * 8 + row % 8) * 256 +
+                          chunk * 8
+                    : a.query,
+                any ? 16 : 0);
+        }
+        common::cp_commit();
+        // Rotary coefficients of the eight queries, evaluated once for all their heads.
+        for (int e = tid; e < 8 * 32; e += kThreads) {
+            const int local = e / 32;
+            float2 c        = make_float2(0.f, 1.f);
+            if (local < packed && first + local < last)
+                c = sparse_gqa_query_rotary(a, first + local, e % 32);
+            s.prologue.rotary[local][e % 32] = c;
+        }
+        common::cp_wait<0>();
+        __syncthreads();
+#pragma unroll 1
+        for (int row = warp; row < 8 * 8; row += kWarps) {
+            const int local = row / 8;
+            auto* slot      = s.prologue.queries + row * 256;
+            float values[8]{};
+            if (live(local)) {
+                const uint4 raw = reinterpret_cast<const uint4*>(slot)[lane];
+                sparse_gqa_raw_query_row(a, raw, s.prologue.rotary[local], slot, lane, values);
+                kv::normalized_hadamard_d256_inplace(values, lane);
+            }
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                slot[common::swizzle_xor_64(row, lane + 32 * i)] =
+                    __half_as_ushort(__float2half_rn(values[i]));
+        }
+        __syncthreads();
+    } else {
+        sparse_gqa_prepare_query<Storage, kWarps, 8, 8>(a, first, last, head, s.prologue.queries,
+                                                        active);
+    }
     common::cp_wait<0>();
     __syncthreads();
     issue_page(0, 0, 0);
@@ -188,7 +239,7 @@ __launch_bounds__(kThreads, 2) __global__
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int r   = h ? r1 : r0;
-                const uint2 v = common::load_vec<uint2>(s.queries + r * 256 + common::swizzle_xor_64(r, d));
+                const uint2 v = common::load_vec<uint2>(s.prologue.queries + r * 256 + common::swizzle_xor_64(r, d));
                 const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
                 const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
                 x[h][c][0] = lo.x;

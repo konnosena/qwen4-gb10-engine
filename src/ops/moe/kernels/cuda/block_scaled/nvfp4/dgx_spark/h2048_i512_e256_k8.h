@@ -96,17 +96,32 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
 }
 
 // input_prepared: the router already quantized the input (prefill_router_quantize).
+// shared_beside: launch_shared_gate_beside produced the shared product; join it before the down.
+// grouped: launch_verify_control already grouped the routes and made the shared product.
 void launch(const Tensor&, const SwiGLUProfile&, const CudaSwiGLUExperts&, const ExpertRoutes&,
             ExpertSubset, const ScaledSwiGLUTerm*, MoeEpilogue, Tensor&, const Storage&,
             TokenValidity, CudaExecutionView, bool shared_prepared = false,
-            bool input_prepared = false);
+            bool input_prepared = false, bool shared_beside = false, bool grouped = false);
+// Verify widths: router, route selection, expert grouping and the shared expert's gate/up in one
+// kernel (routes bit identical to the separate kernels; the shared product per token as in
+// decode). Returns false when the shape or token count is not covered.
+inline bool verify_control_tokens(int tokens) { return tokens > kDecode && tokens <= 8; }
+bool launch_verify_control(const Tensor& x, const MoeWeights&, const CudaSwiGLUExperts&,
+                           const ScaledSwiGLUTerm& shared, const ExpertRoutes&,
+                           const Tensor& coefficient, const routing::RouteStorage&, ExpertSubset,
+                           const Storage&, TokenValidity, CudaExecutionView);
+// Small batches (verify): the shared gate/up runs on a side branch beside the routing and the
+// routed gate/up; launch(..., shared_beside = true) joins it before the shared down.
+inline bool shared_gate_beside(int tokens) { return tokens > kDecode && tokens <= kSingleBlock; }
+void launch_shared_gate_beside(const Tensor&, const ScaledSwiGLUTerm&, const Storage&,
+                               cudaStream_t);
 // Prefill slices with NVFP4 experts: describes quantize_input's work for the router to do.
 bool prefill_router_quantize(const Tensor& x, const CudaSwiGLUExperts&, const ScaledSwiGLUTerm*,
                              const Storage&, routing::RouterInputQuantize&);
 
 // Returns true when it also quantized the product for the A8 down (quantize_product), while the
 // product is still L2 resident.
-bool launch_shared_gate(const Tensor&, const ScaledSwiGLUTerm&, const Storage&, CudaExecutionView,
+bool launch_shared_gate(const Tensor&, const ScaledSwiGLUTerm&, const Storage&, cudaStream_t,
                         bool input_prequantized = false, bool quantize_product = false);
 void launch_shared_down(const Tensor&, const ScaledSwiGLUTerm&, MoeEpilogue, Tensor&,
                         const Storage&, TokenValidity, CudaExecutionView, bool routed_f16 = false,

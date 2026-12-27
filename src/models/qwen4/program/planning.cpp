@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/program/planning.h"
 #include "models/qwen4/execution/dflash.h"
 #include "models/qwen4/work.h"
@@ -254,7 +255,9 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
     plan.reference = {o.max_context, 1, maximum.records};
     plan.working_sets.push_back(std::move(maximum));
     const auto short_tokens = std::min<std::uint64_t>(
-        o.max_context, std::uint64_t(o.prefill_chunk) + o.speculative.draft_tokens + 1);
+        o.max_context,
+        std::uint64_t(o.prefill_chunk) +
+            verify_draft_capacity(o.speculative.backend, o.speculative.draft_tokens) + 1);
     plan.working_sets.push_back(
         work("concurrent requests", o.max_concurrency, o.max_concurrency * pages(short_tokens),
              o.max_concurrency * pages(short_tokens ? short_tokens - 1 : 0)));

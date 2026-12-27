@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include <algorithm>
@@ -351,6 +352,9 @@ struct SpeculativeStats {
     std::uint64_t bypass_steps = 0;
     // Zero verified drafts because no drafts were granted.
     std::uint64_t fallback_steps = 0;
+    // Drafts copied from the request text instead of proposed; included in the totals above.
+    std::uint64_t copied_drafted_tokens  = 0;
+    std::uint64_t copied_accepted_tokens = 0;
     std::vector<std::uint64_t> attempted_per_position;
     std::vector<std::uint64_t> accepted_per_position;
 };

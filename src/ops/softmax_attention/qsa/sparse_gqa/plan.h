@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ops/softmax_attention/qsa/sparse_gqa/arguments.h"
@@ -109,6 +110,6 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const QsaBlockSelection& selected, ContextBucket bucket, SparseGqaPlan plan,
                        const SparseGqaWorkspace& scratch, Tensor& out, CudaExecutionView execution,
                        const Tensor* token_to_seq = nullptr, std::int64_t window_begin = 0,
-                       int window_queries = 0);
+                       int window_queries = 0, const SparseGqaQueryTransform* transform = nullptr);
 
 } // namespace ninfer::ops::detail::qsa

@@ -164,10 +164,8 @@ void launch_decode_down(const ExpertMatrixDeviceView& bank, const ExpertRoutes& 
 }
 
 bool launch_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
-                        CudaExecutionView execution, bool input_prequantized,
-                        bool quantize_product) {
+                        cudaStream_t stream, bool input_prequantized, bool quantize_product) {
     const auto& w     = term.weights.gate_up;
-    const auto stream = execution.stream();
     const LinearBf16Output out{static_cast<__nv_bfloat16*>(s.shared_product.data), I};
     if (shared_a8(x.ne[1], w.policy)) {
         if (!input_prequantized) launch_fp8_a8_quantize(x, w.weight, s.shared_quantized, stream);

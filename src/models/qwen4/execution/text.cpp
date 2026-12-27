@@ -10,6 +10,9 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
 
+#include <algorithm>
+#include <stdexcept>
+
 namespace ninfer::models::qwen4::execution {
 
 TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, StateUpdate update,
@@ -50,6 +53,19 @@ const ops::detail::dense_nvfp4::PanelWeight* TextRun::planes_consumer(std::uint3
     return nullptr;
 }
 
+bool TextRun::reads_block_input(std::uint32_t layer) const {
+    // Prefill projects from the planes alone; verify and decode read the BF16 input.
+    if (!sequence_update(update_)) return true;
+    if (execution_.features.data && parameters_.profile->text.feature_slots[layer] >= 0)
+        return true;
+    const auto& mixer = parameters_.text.layers[layer].mixer;
+    // Without the combined panels the GDN control projection reads the BF16 input.
+    if (const auto* g = std::get_if<GdnParameters>(&mixer)) return !g->prefill_input_control;
+    if (const auto* q = std::get_if<QsaParameters>(&mixer))
+        return !std::holds_alternative<LinearParameters>(q->input);
+    return true;
+}
+
 const ops::Nvfp4Activation* TextRun::input_planes() const {
     return planes_written_ ? &planes_ : nullptr;
 }
@@ -74,7 +90,7 @@ void TextRun::mix(const HcParameters& p, Tensor& injection) {
 
 void TextRun::combine_mix(const Tensor& output, const Tensor& previous_injection,
                           const HcParameters& next, Tensor& next_injection, bool chained,
-                          const ops::detail::dense_nvfp4::PanelWeight* consumer) {
+                          const ops::detail::dense_nvfp4::PanelWeight* consumer, bool planes_only) {
     auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
     {
         auto scratch = execution_.workspace.scope();
@@ -82,6 +98,7 @@ void TextRun::combine_mix(const Tensor& output, const Tensor& previous_injection
         if (consumer && !partitioned_) {
             planes_.global_scale = consumer->activation_global;
             chain.planes         = &planes_;
+            chain.planes_only    = planes_only;
         }
         const auto result =
             ops::hc_combine_norm_mix(roots_.residual, output, previous_injection, next.norm,
@@ -119,6 +136,53 @@ void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
                         roots_.normalized, cuda_);
 }
 
+void TextRun::sample_columns(std::span<const std::int32_t> columns) {
+    sample_columns_.assign(columns.begin(), columns.end());
+}
+
+ops::MoeTokenValidity TextRun::ffn_validity() const {
+    const bool all = std::holds_alternative<PackedPrefillState>(update_) || !tail_columns_.empty();
+    return {all ? Tensor{} : batch_.valid_columns, batch_.tokens};
+}
+
+// Only the sampled columns of a prefill need the last layer's FFN side (the HC mix before the
+// FFN, the FFN and the final combine/norm); its mixer has already updated every column's KV and
+// recurrent state. Move those columns to the front of the activations and narrow the views.
+// The residual keeps its per-column frame even while packed, so frames move as bytes.
+void TextRun::compact_tail() {
+    const auto m = batch_.tokens * batch_.batch;
+    if (sample_columns_.empty() || !sequence_update(update_) || partitioned_ ||
+        execution_.parallel || execution_.conditioning.data)
+        return;
+    std::vector<std::int32_t> keep;
+    for (const auto column : sample_columns_) {
+        if (column < 0) continue;
+        if (column >= m || (!keep.empty() && column <= keep.back())) return;
+        keep.push_back(column);
+    }
+    // Nothing is sampled: keep one column so the remaining calls stay well-formed.
+    if (keep.empty()) keep.push_back(m - 1);
+    const auto count = static_cast<std::int32_t>(keep.size());
+    if (count >= m) return;
+    const auto move = [&](Tensor& t, int dim) {
+        const auto pitch = static_cast<std::size_t>(t.nb[dim]);
+        auto* base       = static_cast<std::uint8_t*>(t.data);
+        // Destination j never exceeds a later source column, so ascending order is safe.
+        for (std::int32_t j = 0; j < count; ++j)
+            if (keep[j] != j)
+                copy_bytes_async({base + j * pitch, pitch, t.device},
+                                 {base + keep[j] * pitch, pitch, t.device}, cuda_);
+        t = t.slice(dim, 0, count);
+    };
+    move(roots_.residual, 2);
+    move(roots_.output, 1);
+    move(roots_.attention_injection, 1);
+    roots_.normalized    = roots_.normalized.slice(2, 0, count);
+    roots_.input         = roots_.input.slice(1, 0, count);
+    roots_.ffn_injection = roots_.ffn_injection.slice(1, 0, count);
+    tail_columns_        = std::move(keep);
+}
+
 bool TextRun::advance_layer(std::uint32_t i) {
     const nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
     const auto& p = parameters_.text.layers[i];
@@ -131,12 +195,9 @@ bool TextRun::advance_layer(std::uint32_t i) {
             return false;
         mixer(i);
         if (execution_.experts) {
-            const auto valid = std::holds_alternative<PackedPrefillState>(update_)
-                                   ? Tensor{}
-                                   : batch_.valid_columns;
             if (!execution_.experts->start(std::get<moe::Parameters>(p.ffn).bank, roots_.input,
-                                           roots_.output, {valid, batch_.tokens},
-                                           execution_.workspace, {})) {
+                                           roots_.output, ffn_validity(), execution_.workspace,
+                                           {})) {
                 waiting_moe_ = true;
                 return false;
             }
@@ -199,14 +260,16 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
         execution_.first_collective_ready->wait(cuda_.stream());
     // The residual stays packed when the next combine() is another combine/norm/mix.
     const bool chained = !(config.ple && i + 1 == config.ple->layer) && i + 1 < config.layers.size();
-    combine_mix(reduce_output(), roots_.attention_injection, p.ffn_hc, roots_.ffn_injection,
-                chained);
+    auto output        = reduce_output();
+    if (i + 1 == config.layers.size()) {
+        compact_tail();
+        if (!tail_columns_.empty()) output = roots_.output;
+    }
+    combine_mix(output, roots_.attention_injection, p.ffn_hc, roots_.ffn_injection, chained);
 }
 
 void TextRun::resident_ffn(std::uint32_t i) {
-    const auto valid =
-        std::holds_alternative<PackedPrefillState>(update_) ? Tensor{} : batch_.valid_columns;
-    feed_forward(roots_.input, parameters_.text.layers[i], roots_.output, {valid, batch_.tokens},
+    feed_forward(roots_.input, parameters_.text.layers[i], roots_.output, ffn_validity(),
                  execution_.workspace, cuda_);
 }
 
@@ -222,8 +285,10 @@ void TextRun::combine(std::uint32_t i) {
     if (config.ple && i + 1 == config.ple->layer) {
         ops::hc_combine(roots_.residual, output, roots_.ffn_injection, roots_.residual, cuda_);
     } else if (i + 1 < config.layers.size()) {
+        const auto* consumer = planes_consumer(i + 1);
         combine_mix(output, roots_.ffn_injection, parameters_.text.layers[i + 1].attention_hc,
-                    roots_.attention_injection, true, planes_consumer(i + 1));
+                    roots_.attention_injection, true, consumer,
+                    consumer && !reads_block_input(i + 1));
     } else {
         auto dest = roots_.residual;
         if (execution_.conditioning.data)
@@ -266,7 +331,15 @@ void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t>
             const auto column = columns[i];
             if (column < 0) continue; // The member resumes at a cached frontier.
             auto dest = sample.slice(1, i, 1);
-            if (column >= partition_.begin && column < partition_.begin + partition_.count)
+            if (!tail_columns_.empty()) {
+                const auto found = std::ranges::find(tail_columns_, column);
+                if (found == tail_columns_.end())
+                    throw std::logic_error("Qwen4 sample column outside the compacted tail");
+                ops::hc_mix(roots_.normalized.slice(
+                                2, static_cast<std::int32_t>(found - tail_columns_.begin()), 1),
+                            p.final_hc.mix, execution_.workspace, dest, cuda_);
+            } else if (column >= partition_.begin &&
+                       column < partition_.begin + partition_.count)
                 ops::hc_mix(roots_.normalized.slice(2, column - partition_.begin, 1),
                             p.final_hc.mix, execution_.workspace, dest, cuda_);
             if (partitioned_)

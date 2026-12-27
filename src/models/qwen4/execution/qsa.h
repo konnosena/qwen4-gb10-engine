@@ -58,6 +58,7 @@ private:
     CudaExecutionView cuda_;
     const PackedPrefillState* packed_;
     const ops::Nvfp4Activation* input_planes_;
+    bool deferred_query_ = false; // packed prefill: the attention prepares the raw query
     MemoryArena::Scope scope_;
     workspace::QsaBuffers buffers_;
 };

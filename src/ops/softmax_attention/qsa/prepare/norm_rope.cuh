@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ops/common/cuda/reduce.cuh"
@@ -80,24 +81,13 @@ __device__ __forceinline__ void prepare_head(const __nv_bfloat16* input,
     for (int j = 0; j < D / 32; ++j) out[lane + 32 * j] = __float2bfloat16_rn(x[j]);
 }
 
+// vector_norm_rotate on a row already loaded: words hold features lane * D / 32 .. + D / 32 - 1.
 template <int D, bool VectorWeights>
 __device__ __forceinline__ void
-vector_norm_rotate(const __nv_bfloat16* input, const __nv_bfloat16* weight, float epsilon,
-                   const float2* coefficients, int lane, float (&x)[D / 32]) {
+vector_norm_rotate_words(const unsigned (&words)[D / 64], const __nv_bfloat16* weight,
+                         float epsilon, const float2* coefficients, int lane, float (&x)[D / 32]) {
     static_assert(D == 128 || D == 256);
     constexpr int N = D / 32;
-    unsigned words[N / 2];
-    if constexpr (N == 8) {
-        const uint4 a = reinterpret_cast<const uint4*>(input)[lane];
-        words[0]      = a.x;
-        words[1]      = a.y;
-        words[2]      = a.z;
-        words[3]      = a.w;
-    } else {
-        const uint2 a = reinterpret_cast<const uint2*>(input)[lane];
-        words[0]      = a.x;
-        words[1]      = a.y;
-    }
     unsigned weight_words[N / 2];
     if constexpr (VectorWeights) {
         if constexpr (N == 8) {
@@ -133,6 +123,27 @@ vector_norm_rotate(const __nv_bfloat16* input, const __nv_bfloat16* weight, floa
             x[j]          = x[j] * sc.y + (lane * N < 32 ? -mate * sc.x : mate * sc.x);
         }
     }
+}
+
+template <int D, bool VectorWeights>
+__device__ __forceinline__ void
+vector_norm_rotate(const __nv_bfloat16* input, const __nv_bfloat16* weight, float epsilon,
+                   const float2* coefficients, int lane, float (&x)[D / 32]) {
+    static_assert(D == 128 || D == 256);
+    constexpr int N = D / 32;
+    unsigned words[N / 2];
+    if constexpr (N == 8) {
+        const uint4 a = reinterpret_cast<const uint4*>(input)[lane];
+        words[0]      = a.x;
+        words[1]      = a.y;
+        words[2]      = a.z;
+        words[3]      = a.w;
+    } else {
+        const uint2 a = reinterpret_cast<const uint2*>(input)[lane];
+        words[0]      = a.x;
+        words[1]      = a.y;
+    }
+    vector_norm_rotate_words<D, VectorWeights>(words, weight, epsilon, coefficients, lane, x);
 }
 
 template <int D, bool VectorWeights>

@@ -423,14 +423,32 @@ void qsa_prepare_kv_update(const QsaKvProjectionView& projected,
                            QsaCacheView cache, QsaTailStateView after, CudaExecutionView execution,
                            const Tensor& live_rows = {});
 
+// Query preparation deferred from the packed prepare to the packed attention: the query buffer
+// keeps the raw projection, and qsa_sparse_gqa applies the query normalization and rotary
+// embedding of qsa_prepare (bit-identical) while it loads each query.
+struct QsaDeferredQuery {
+    Tensor query_norm;     // BF16 [256], QsaPrepareParameters::query_norm.
+    Tensor rope_positions; // I32 [N,A], the coordinates passed to qsa_prepare_update.
+    float rms_epsilon = 1e-6F;
+    float rope_theta  = 1e7F;
+};
+
+// Whether a packed call may defer its query preparation (qsa_prepare_update with defer_query and
+// qsa_sparse_gqa with the matching QsaDeferredQuery); otherwise both use the prepared query.
+[[nodiscard]] bool qsa_defers_query(KvCacheStorage storage, std::int32_t query_heads,
+                                    std::int32_t kv_heads, const RaggedSequenceView& ragged,
+                                    const QsaPrepareParameters& parameters);
+
 // Packed prepare publishes a new tail for each segment and writes the same cache planes as
 // qsa_prepare. Projections and outputs use a flat N-token axis, and rope_positions is I32
-// [N,A], A=1 or 3, with contiguous tokens and non-overlapping axes.
+// [N,A], A=1 or 3, with contiguous tokens and non-overlapping axes. With defer_query (only where
+// qsa_defers_query holds) the query output is not written: query keeps the raw projection.
 void qsa_prepare_update(const QsaProjectionView& projected, const QsaPrepareParameters& parameters,
                         const QsaRaggedBatchView& batch, const Tensor& rope_positions,
                         const ConstQsaTailStateView& before, QsaCacheView cache,
                         QsaTailStateView after, Tensor& query, Tensor& index_query,
-                        MemoryArena& workspace, CudaExecutionView execution);
+                        MemoryArena& workspace, CudaExecutionView execution,
+                        bool defer_query = false);
 void qsa_prepare_kv_update(const QsaKvProjectionView& projected,
                            const QsaKvPrepareParameters& parameters,
                            const QsaRaggedBatchView& batch, const Tensor& rope_positions,
@@ -443,7 +461,8 @@ void qsa_indexer(const Tensor& index_query, const ConstQsaIndexCacheView& cache,
 void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
                     const ConstPagedKVBatchLayerView& cache, const QsaRaggedBatchView& batch,
                     const QsaBlockSelection& selected, ContextBucket bucket, MemoryArena& workspace,
-                    Tensor& out, CudaExecutionView execution);
+                    Tensor& out, CudaExecutionView execution,
+                    const QsaDeferredQuery* deferred = nullptr);
 
 [[nodiscard]] std::size_t qsa_prepare_update_ragged_workspace_capacity_bytes(int min_tokens,
                                                                              int max_tokens,

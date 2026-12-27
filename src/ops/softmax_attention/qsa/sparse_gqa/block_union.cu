@@ -11,10 +11,12 @@ using Tile = SparseGqaUnionTile;
 
 // Classify on device for graph replay. One warp walks each selection in order.
 // Stop between rounds so even fully disjoint inputs leave empty hash slots.
+// Without dense_tiles, complete short prefixes are classified as unions too (the v2 pass takes
+// them).
 template <bool Ragged>
 __global__ void
 classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometry, Ragged> a,
-               int queries, int limit, bool enable_sub4) {
+               int queries, int limit, bool enable_sub4, bool dense_tiles) {
     const int tid = threadIdx.x, m = tid / 32, lane = tid % 32;
     const int offset = a.union_start(blockIdx.x);
     const int n =
@@ -35,7 +37,7 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
         }
         return;
     }
-    if (__syncthreads_and(work.count == work.complete && work.size <= 2048)) {
+    if (__syncthreads_and(work.count == work.complete && work.size <= 2048) && dense_tiles) {
         if (!tid) tile.count = Tile::dense;
         return;
     }
@@ -928,7 +930,8 @@ void launch_block_union_impl(SparseGqaKernelArguments<EightHeadGeometry, Ragged>
                         : kSparseRotatedValue<Storage> && queries <= 512 ? 768
                                                                          : Tile::capacity;
     constexpr bool enable_sub4 = NINFER_TARGET_SPARK && Storage == KvCacheStorage::BFloat16;
-    classify_tiles<<<groups, 256, 0, execution.stream()>>>(a, queries, limit, enable_sub4);
+    classify_tiles<<<groups, 256, 0, execution.stream()>>>(a, queries, limit, enable_sub4,
+                                                           !use_v2);
     const auto submit = [&]<bool Dense>() {
         constexpr int warps   = Dense ? 16 : 8;
         constexpr auto kernel = qsa_shared_kv<Dense, Storage, Vector, Ragged>;
@@ -936,7 +939,7 @@ void launch_block_union_impl(SparseGqaKernelArguments<EightHeadGeometry, Ragged>
         const int shared      = common::prepare_shared<bytes, kernel, true>();
         kernel<<<dim3(groups, a.splits, 2), warps * 32, shared, execution.stream()>>>(a, queries);
     };
-    submit.template operator()<true>();
+    if (!use_v2) submit.template operator()<true>();
 #if NINFER_TARGET_SPARK
     if constexpr (Storage == KvCacheStorage::BFloat16) {
         {

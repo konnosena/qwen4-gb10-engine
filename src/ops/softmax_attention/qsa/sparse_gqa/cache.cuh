@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ninfer/types.h"
@@ -5,6 +6,7 @@
 #include "ops/kv_cache/kernels/hadamard.cuh"
 #include "ops/common/quant/nvfp4.cuh"
 #include "ops/softmax_attention/kernels/causal/tile_io.cuh"
+#include "ops/softmax_attention/qsa/prepare/norm_rope.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/arguments.h"
 
 namespace ninfer::ops::detail::qsa {
@@ -130,8 +132,47 @@ __device__ __forceinline__ int4 sparse_gqa_expand_prepared(const std::uint8_t* d
         return sparse_gqa_expand<Storage, Key, true>(data, scales, d);
 }
 
+// Rotary coefficient `lane` (sine, cosine) of flat query q under a deferred query transform:
+// the values qsa_prepare evaluates for the token (theta >= 1, bounded phase).
+template <class Arguments>
+__device__ __forceinline__ float2 sparse_gqa_query_rotary(const Arguments& a, std::int64_t q,
+                                                          int lane) {
+    const auto& t   = a.transform;
+    const int axis  = t.rope_axes == 1 ? 0 : lane % 3;
+    const int coord = t.rope[q + t.rope_axis_stride * axis];
+    return prepare_sincos<true>(t.frequency[lane], coord);
+}
+
+// One raw query head row (BF16 [256]; `raw` holds this lane's features 8 lane .. +7) through
+// qsa_prepare's normalization and rotary embedding, rounded to BF16 as qsa_prepare stores it;
+// values[i] receives feature lane + 32 i.
+// `rotary` holds the row's 32 coefficients; `stage` is 512 bytes of warp-private shared memory.
+template <class Arguments>
+__device__ __forceinline__ void sparse_gqa_raw_query_row(const Arguments& a, const uint4& raw,
+                                                         const float2* rotary,
+                                                         std::uint16_t* stage, int lane,
+                                                         float (&values)[8]) {
+    float x[8];
+    const unsigned input[4] = {raw.x, raw.y, raw.z, raw.w};
+    vector_norm_rotate_words<256, true>(input, a.transform.norm, a.transform.epsilon, rotary, lane,
+                                        x);
+    unsigned words[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __nv_bfloat162_raw pair = __floats2bfloat162_rn(x[2 * j], x[2 * j + 1]);
+        words[j]                      = unsigned(pair.x) | (unsigned(pair.y) << 16);
+    }
+    __syncwarp(); // the rotary coefficients may live in `stage`
+    reinterpret_cast<uint4*>(stage)[lane] = make_uint4(words[0], words[1], words[2], words[3]);
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) values[i] = __uint_as_float(unsigned(stage[lane + 32 * i]) << 16);
+    __syncwarp();
+}
+
 // Q is transformed only in registers and the existing shared prologue space. No A8/A4 operand
 // or additional global Q tensor is formed. Padded head rows match the chosen contraction.
+// With a deferred query transform (a.transform.norm) every row evaluates its own coefficients.
 template <KvCacheStorage Storage, int Warps, int Queries, int PaddedHeads = 16, int PacketHeads = 0,
           class Geometry, bool Ragged>
 __device__ void sparse_gqa_prepare_query(const SparseGqaKernelArguments<Geometry, Ragged>& a,
@@ -146,10 +187,19 @@ __device__ void sparse_gqa_prepare_query(const SparseGqaKernelArguments<Geometry
             float values[8]{};
             if (q < last && ((live_mask >> (row / PaddedHeads)) & 1) && h < a.ratio &&
                 (!PacketHeads || column % 8 < PacketHeads)) {
+                const auto* source = a.query + (q * a.query_heads + head * a.ratio + h) * 256;
+                if (a.transform.norm) {
+                    auto* stage = target + row * 256;
+                    reinterpret_cast<float2*>(stage)[lane] = sparse_gqa_query_rotary(a, q, lane);
+                    __syncwarp();
+                    sparse_gqa_raw_query_row(a, reinterpret_cast<const uint4*>(source)[lane],
+                                             reinterpret_cast<const float2*>(stage), stage, lane,
+                                             values);
+                } else {
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    values[i] = __bfloat162float(
-                        a.query[(q * a.query_heads + head * a.ratio + h) * 256 + lane + 32 * i]);
+                    for (int i = 0; i < 8; ++i)
+                        values[i] = __bfloat162float(source[lane + 32 * i]);
+                }
                 kv::normalized_hadamard_d256_inplace(values, lane);
             }
 #pragma unroll

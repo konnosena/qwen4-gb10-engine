@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "core/arena.h"
@@ -76,6 +77,15 @@ void gdn_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Te
 void gdn_control_proj(const Tensor& x, const ProjectionWeights& weights, const Tensor& a_log,
                       const Tensor& dt_bias, GdnControlOutputs out, MemoryArena& workspace,
                       CudaExecutionView execution);
+
+/**
+ * The (heads, K) = (32, 2048) control from projection rows computed elsewhere (the input
+ * projection GEMM): rows is BF16 [R, M] with R >= 64, a[h, m] = rows[h, m] and
+ * b[h, m] = rows[32 + h, m]; rows 64.. are ignored. g and beta follow gdn_control_proj's formula
+ * on those values.
+ */
+void gdn_control_from_rows(const Tensor& rows, const Tensor& a_log, const Tensor& dt_bias,
+                           GdnControlOutputs out, CudaExecutionView execution);
 
 [[nodiscard]] std::size_t
 gdn_control_proj_workspace_capacity_bytes(const ProjectionProfile& weights, std::int32_t first,

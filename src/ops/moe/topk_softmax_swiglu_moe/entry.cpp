@@ -144,7 +144,7 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                                         &shared, mode, output, storage.nvfp4, token_validity,
                                         execution, fused || plan.router.programmatic, fused);
 #else
-            bool fused = false, quantized = false;
+            bool fused = false, quantized = false, beside = false, grouped = false;
             if (subset.kind == ExpertSubsetKind::None) {
                 routing::launch_shared_gate(input, weights.control, storage.shared, token_validity,
                                             execution);
@@ -152,7 +152,16 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                 fused = kernel::nvfp4_h2048::launch_decode_control_shared(
                     input, weights, storage.routes, storage.shared, storage.route, storage.nvfp4,
                     token_validity, execution);
-                if (!fused) {
+                if (!fused && plan.router.algorithm == routing::RouterAlgorithm::TokenTile &&
+                    !plan.router.count_assignments)
+                    grouped = kernel::nvfp4_h2048::launch_verify_control(
+                        input, weights, weights.routed, shared, storage.routes, storage.shared,
+                        storage.route, subset, storage.nvfp4, token_validity, execution);
+                beside = !fused && !grouped && kernel::nvfp4_h2048::shared_gate_beside(count);
+                if (beside)
+                    kernel::nvfp4_h2048::launch_shared_gate_beside(input, shared, storage.nvfp4,
+                                                                   execution.stream());
+                if (!fused && !grouped) {
                     // Prefill: the router also quantizes the expert inputs from its x tiles.
                     routing::RouterInputQuantize quantize;
                     const bool prequantize = kernel::nvfp4_h2048::prefill_router_quantize(
@@ -165,7 +174,8 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
             }
             kernel::nvfp4_h2048::launch(input, p.ffn, weights.routed, storage.routes, subset,
                                         &shared, mode, output, storage.nvfp4, token_validity,
-                                        execution, fused, quantized);
+                                        execution, fused || beside || grouped, quantized, beside,
+                                        grouped);
 #endif
             continue;
         }

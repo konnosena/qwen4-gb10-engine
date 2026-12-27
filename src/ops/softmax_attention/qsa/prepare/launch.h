@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "ninfer/ops/qsa.h"
@@ -22,7 +23,7 @@ void launch_prepare_update(const QsaProjectionView& p, const QsaPrepareParameter
                            const QsaRaggedBatchView& batch, const Tensor& rope,
                            const ConstQsaTailStateView& before, QsaCacheView cache,
                            QsaTailStateView after, Tensor& query, Tensor& index_query,
-                           CudaExecutionView execution);
+                           CudaExecutionView execution, bool defer_query = false);
 
 void launch_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPrepareParameters& params,
                               const QsaRaggedBatchView& batch, const Tensor& rope,

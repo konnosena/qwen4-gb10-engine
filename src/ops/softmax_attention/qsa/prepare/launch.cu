@@ -106,6 +106,7 @@ struct PreparePlan {
     bool token_major, bounded_phase, vector_weights;
     int warps;
     bool single_segment = false;
+    bool defer_query    = false; // skip the query heads (the attention prepares them)
 };
 
 PreparePlan select_prepare_plan(const PrepareArguments& args, float theta, int query_heads) {
@@ -128,8 +129,8 @@ PreparePlan select_prepare_plan(const PrepareArguments& args, float theta, int q
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
           int KvHeads, bool Ragged>
 void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
-    const auto launch = [&]<bool TokenMajor, int Warps = 4>() {
-        constexpr int groups = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
+    const auto launch = [&]<bool TokenMajor, int Warps = 4, bool DeferQuery = false>() {
+        constexpr int groups = PrepareGeometry<QueryHeads, KvHeads, Warps, DeferQuery>::groups;
         // GB10 benefits from vector BF16 stores in either geometry. Keep the existing
         // quantized schedule for 24 query heads and use contiguous KV for 16 heads and KV-only.
         constexpr bool vector_kv  = KvHeads >= 2 && (NINFER_TARGET_RTX5090 || QueryHeads != 24 ||
@@ -145,7 +146,11 @@ void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t str
                 const dim3 grid =
                     TokenMajor ? dim3(tokens * groups, rows) : dim3(tokens, rows, groups);
                 if constexpr (Ragged) {
-                    if (plan.single_segment)
+                    if constexpr (DeferQuery)
+                        prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
+                                              QueryHeads, KvHeads, vector_kv, true, Warps, true>
+                            <<<grid, Warps * 32, 0, stream>>>(window);
+                    else if (plan.single_segment)
                         prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
                                               QueryHeads, KvHeads, vector_kv, true, Warps>
                             <<<grid, Warps * 32, 0, stream>>>(window);
@@ -162,10 +167,18 @@ void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t str
     };
     if constexpr (QueryHeads == 16 && BoundedPhase && VectorWeights) {
         if (plan.warps == 8) {
+            if constexpr (Ragged && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) {
+                if (plan.defer_query && plan.single_segment) {
+                    launch.template operator()<true, 8, true>();
+                    return;
+                }
+            }
+            if (plan.defer_query) throw std::logic_error("qsa_prepare: query cannot be deferred");
             launch.template operator()<true, 8>();
             return;
         }
     }
+    if (plan.defer_query) throw std::logic_error("qsa_prepare: query cannot be deferred");
     if constexpr (QueryHeads == 0 && KvHeads != 4)
         launch.template operator()<true>();
     else if (plan.token_major)
@@ -388,7 +401,7 @@ void launch_prepare_update(const QsaProjectionView& p, const QsaPrepareParameter
                            const QsaRaggedBatchView& batch, const Tensor& rope,
                            const ConstQsaTailStateView& before, QsaCacheView cache,
                            QsaTailStateView after, Tensor& query, Tensor& index_query,
-                           CudaExecutionView execution) {
+                           CudaExecutionView execution, bool defer_query) {
     const QsaKvProjectionView kv{p.key, p.value, p.index_key};
     auto args           = ragged_arguments(kv, params.kv, batch, rope, before, cache);
     args.q              = static_cast<const __nv_bfloat16*>(p.query.data);
@@ -399,6 +412,7 @@ void launch_prepare_update(const QsaProjectionView& p, const QsaPrepareParameter
     args.out_iq         = static_cast<__nv_bfloat16*>(index_query.data);
     auto plan           = select_prepare_plan(args, params.kv.rope_theta, p.query.ne[1]);
     plan.single_segment = batch.ragged.num_seqs() == 1;
+    plan.defer_query    = defer_query;
     launch<true, true>(args, plan, cache.main.storage, execution, p.query.ne[1]);
     launch_tail_update(kv, batch, rope, before, after, execution);
 }

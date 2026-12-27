@@ -2,7 +2,8 @@
 // Copyright 2026 Qwen4 GB10 contributors
 #pragma once
 // Prefill W4A4 GEMM over the panel layout (weight.h): y[m, n] = sum_k x[m, k] W[n, k] with x the
-// NVFP4 activation planes (ninfer/ops/nvfp4_activation.h) and BF16 outputs.
+// NVFP4 activation planes (ninfer/ops/nvfp4_activation.h) and BF16 outputs, or FP8 E4M3 outputs
+// with one FP32 scale (amax / 448 of the BF16-rounded values) per 128 rows of a token.
 //
 // Persistent CTAs (one per SM) walk tiles of 256 tokens x one 128-row panel. The panels are taken
 // in groups of kPanelGroup; inside a group consecutive tiles take the panels of one token tile,
@@ -16,7 +17,9 @@
 // Thread 0 keeps kStages - 1 stages in flight across tile boundaries, so the next tile's
 // operands load while the current tile's accumulators go straight from registers to global
 // memory (quad transposes, 16-byte stores marked evict-first). The output stream is the
-// floor of this GEMM on GB10, and this keeps it overlapped with the tensor work.
+// floor of this GEMM on GB10, and this keeps it overlapped with the tensor work. A panel is one
+// FP8 scale block: the two warps of a token range exchange their row maxima through shared
+// memory, then write half the bytes of the BF16 form.
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -24,6 +27,7 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include <cstdint>
 
@@ -39,11 +43,13 @@ inline constexpr int kACodeBytes  = kBlockTokens * kStageK / 2;  // 16384
 inline constexpr int kAScaleBytes = kBlockTokens * kStageK / 16; // 2048
 inline constexpr int kWBytes      = 2 * kSliceBytes;             // 9216
 inline constexpr int kStageBytes  = kACodeBytes + kAScaleBytes + kWBytes;
-inline constexpr int kSmemBytes   = kStages * kStageBytes + 64 + 1024;
+inline constexpr int kExchangeBytes = 2 * kBlockTokens * 4; // FP8 outputs: per-warp row maxima
+inline constexpr int kSmemBytes     = kStages * kStageBytes + 64 + kExchangeBytes + 1024;
 static_assert(kStageBytes % 1024 == 0);
 
 struct Segments {
-    __nv_bfloat16* data[kMaxSegments];
+    void* data[kMaxSegments];   // BF16 [rows, M], or FP8 E4M3 codes [rows, M] when scales are set
+    float* scales[kMaxSegments]; // FP8 outputs: FP32 [rows / 128, M]; null: BF16 output
     std::int32_t begin[kMaxSegments + 1];
     std::int32_t count;
 };
@@ -130,12 +136,17 @@ __device__ __forceinline__ void tile_origin(int tile, const Args& args, int& pan
     token0          = tt * kBlockTokens;
 }
 
+__device__ __forceinline__ float bf16_low(unsigned v) { return __uint_as_float(v << 16); }
+__device__ __forceinline__ float bf16_high(unsigned v) { return __uint_as_float(v & 0xFFFF0000U); }
+
+template <bool Fp8Out>
 __global__ void __launch_bounds__(kThreads, 1)
     gemm_kernel(const __grid_constant__ CUtensorMap a_codes, const Args args) {
     extern __shared__ std::uint8_t smem_raw[];
     const unsigned misalign = common::smem_addr(smem_raw) & 1023U;
     std::uint8_t* smem      = smem_raw + ((1024U - misalign) & 1023U);
     auto* full              = reinterpret_cast<std::uint64_t*>(smem + kStages * kStageBytes);
+    auto* exchange          = reinterpret_cast<float*>(smem + kStages * kStageBytes + 64);
 
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int wm = warp >> 1, wn = warp & 1;
@@ -256,14 +267,89 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
         for (int s = 1; s < kMaxSegments; ++s)
             seg += (s < args.out.count && row0 >= args.out.begin[s]) ? 1 : 0;
-        __nv_bfloat16* data_list[kMaxSegments + 1];
+        void* data_list[kMaxSegments + 1];
 #pragma unroll
         for (int s = 0; s < kMaxSegments; ++s) data_list[s] = args.out.data[s];
         data_list[kMaxSegments] = nullptr;
-        const int begin     = pick_segment(args.out.begin, seg);
-        const int width     = pick_segment(args.out.begin, seg + 1) - begin;
-        __nv_bfloat16* base = pick_segment(data_list, seg) + (row0 - begin) + wn * 64 + 8 * q;
-        const float alpha   = args.alpha;
+        const int begin   = pick_segment(args.out.begin, seg);
+        const int width   = pick_segment(args.out.begin, seg + 1) - begin;
+        const float alpha = args.alpha;
+        if constexpr (Fp8Out) {
+            float* scale_list[kMaxSegments + 1];
+#pragma unroll
+            for (int s = 0; s < kMaxSegments; ++s) scale_list[s] = args.out.scales[s];
+            scale_list[kMaxSegments] = nullptr;
+            float* scales = pick_segment(scale_list, seg);
+            if (scales) {
+                scales += (row0 - begin) / kPanelRows;
+                auto* codes = static_cast<std::uint8_t*>(pick_segment(data_list, seg)) +
+                              (row0 - begin) + wn * 64 + 16 * q;
+                const int blocks = width / kPanelRows;
+                // Row maxima of this warp's 64 columns, then of the panel with the partner warp.
+                float amax[4][2];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        float m = 0.0F;
+#pragma unroll
+                        for (int jj = 0; jj < 8; ++jj) {
+                            const unsigned v = pack_bf16x2(acc[i][jj][2 * half] * alpha,
+                                                           acc[i][jj][2 * half + 1] * alpha);
+                            m = fmaxf(m, fmaxf(fabsf(bf16_low(v)), fabsf(bf16_high(v))));
+                        }
+                        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, 1));
+                        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFU, m, 2));
+                        amax[i][half]   = m;
+                        const int local = wm * 64 + i * 16 + r8 + 8 * half;
+                        if (q == 0) exchange[wn * kBlockTokens + local] = m;
+                    }
+                // The two warps of this token range; the next write follows a CTA-wide barrier
+                // of the next tile's main loop.
+                asm volatile("bar.sync %0, 64;" : : "r"(1 + wm) : "memory");
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const int local = wm * 64 + i * 16 + r8 + 8 * half;
+                        const int token = token0 + local;
+                        const float m =
+                            fmaxf(amax[i][half], exchange[(wn ^ 1) * kBlockTokens + local]);
+                        float scale = m / 448.F;
+                        float inv   = scale > 0.F ? 1.F / scale : 0.F;
+                        if (isinf(inv)) scale = inv = 0.F;
+                        unsigned w[4];
+#pragma unroll
+                        for (int x = 0; x < 4; ++x) {
+                            const float* lo = acc[i][2 * x] + 2 * half;
+                            const float* hi = acc[i][2 * x + 1] + 2 * half;
+                            const unsigned l = pack_bf16x2(lo[0] * alpha, lo[1] * alpha);
+                            const unsigned h = pack_bf16x2(hi[0] * alpha, hi[1] * alpha);
+                            const unsigned c0 = __nv_cvt_float2_to_fp8x2(
+                                make_float2(bf16_low(l) * inv, bf16_high(l) * inv),
+                                __NV_SATFINITE, __NV_E4M3);
+                            const unsigned c1 = __nv_cvt_float2_to_fp8x2(
+                                make_float2(bf16_low(h) * inv, bf16_high(h) * inv),
+                                __NV_SATFINITE, __NV_E4M3);
+                            w[x] = c0 | (c1 << 16);
+                        }
+                        // After the transpose lane q holds columns 16q + {0,1,8,9}, {2,3,10,11},
+                        // {4,5,12,13}, {6,7,14,15}; the byte permutes put them in order.
+                        const uint4 t   = quad_transpose(w, q);
+                        const uint4 row = make_uint4(
+                            __byte_perm(t.x, t.y, 0x5410), __byte_perm(t.z, t.w, 0x5410),
+                            __byte_perm(t.x, t.y, 0x7632), __byte_perm(t.z, t.w, 0x7632));
+                        if (token < args.tokens) {
+                            const auto at = static_cast<std::int64_t>(token);
+                            store_evict_first(codes + at * width, row, policy);
+                            if (wn == 0 && q == 0) scales[at * blocks] = scale;
+                        }
+                    }
+                continue;
+            }
+        }
+        __nv_bfloat16* base = static_cast<__nv_bfloat16*>(pick_segment(data_list, seg)) +
+                              (row0 - begin) + wn * 64 + 8 * q;
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll

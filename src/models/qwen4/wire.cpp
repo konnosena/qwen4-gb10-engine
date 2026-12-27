@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/qwen4/wire.h"
 
 #include "models/common/context/wire.h"
@@ -225,6 +226,7 @@ void encode_work(Encoder& out, const Work& work, const VisionInputBindings& inpu
                 rows(out, v.rows, rank);
                 integers(out, v.draft_extents);
                 decode_route(out, *v.speculative);
+                integers(out, v.copied);
             } else if constexpr (std::is_same_v<T, ContextWork>) {
                 out.u8(3);
                 out.u64(v.bindings.size());
@@ -279,6 +281,7 @@ Work decode_work(Decoder& in, const VisionInputBindings& inputs) {
         std::uint64_t positions = v.rows.size();
         for (auto n : v.draft_extents) positions += n;
         v.speculative  = decode_route(in, shape, positions);
+        v.copied       = integers<TokenId>(in);
         work.operation = std::move(v);
         break;
     }

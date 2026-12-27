@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include "runtime/observability/gpu_timing.h"
@@ -116,6 +117,7 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_dflash();
+    void prepare_copied_drafts();
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -197,6 +199,8 @@ public:
     PleDriver ple_driver;
     CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
+    // Copied drafts staged as one-point proposals: IDs, confidences, candidates, laws.
+    PinnedHostBuffer copied_drafts;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::unique_ptr<GraphInputs> graph_inputs;

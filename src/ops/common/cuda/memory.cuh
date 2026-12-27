@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -16,6 +17,12 @@ __device__ __forceinline__ void prefetch_l2(const void* data, std::size_t bytes,
         const auto* address = static_cast<const char*>(data) + offset;
         asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
     }
+}
+
+// Asynchronous bulk copy of [data, data + bytes) into L2 (TMA unit, no completion signal).
+// data must be 16-byte aligned and bytes a multiple of 16.
+__device__ __forceinline__ void bulk_prefetch_l2(const void* data, unsigned bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(data), "r"(bytes) : "memory");
 }
 
 template <class V, class T>

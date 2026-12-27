@@ -1,3 +1,4 @@
+// Modified in 2026 by Qwen4 GB10 contributors.
 #include "models/common/speculative/controller.h"
 
 #include "models/common/speculative/cost_query.h"
@@ -578,8 +579,11 @@ void record_speculative_commit(SpeculativeStats& stats, SequenceSpeculativeState
     stats.proposed_tokens += proposed;
     stats.drafted_tokens += drafted;
     stats.accepted_tokens += accepted;
-    for (std::uint32_t i = 0; i < drafted; ++i) ++stats.attempted_per_position[i];
-    for (std::uint32_t i = 0; i < accepted; ++i) ++stats.accepted_per_position[i];
+    // Copied proposals can be longer than the per-position window.
+    const auto attempted = std::min<std::size_t>(drafted, stats.attempted_per_position.size());
+    const auto kept      = std::min<std::size_t>(accepted, stats.accepted_per_position.size());
+    for (std::size_t i = 0; i < attempted; ++i) ++stats.attempted_per_position[i];
+    for (std::size_t i = 0; i < kept; ++i) ++stats.accepted_per_position[i];
 }
 
 DecodeRoundPlan select_adaptive_round(SpeculativeBackend backend, std::uint32_t max_drafts,
